@@ -11,11 +11,11 @@ It was reviewed adversarially by an application developer (the primary stakehold
 | **G1**, **G2**, … | A gap or contradiction, listed in section 11. |
 | *proposed* | A name or shape that PLAN.md does not give. It is used only so that a drawing or manifest can be complete. It is not a decision. |
 | **◇** | Depends on the Authorino spike (PLAN.md, section 9.3). If Authorino becomes the data plane, this part changes (section 10). |
-| [run] | A review ran it in a local lab: the Envoy Gateway 1.10.1 offline translator or standalone mode and Envoy 1.40.2. No Kubernetes cluster, operator, Keystone, OpenFGA or Keycloak. |
+| [run] | A review ran it in a local lab: the Envoy Gateway 1.10.1 offline translator or standalone mode and Envoy 1.40.2. No Kubernetes cluster, operator, Keystone, OpenFGA or Keycloak. The tenant rules of section 9 were run separately, on a Kubernetes 1.32.0 API server alone with the Gateway API 1.4.0 definitions. |
 | [read] | Taken from official documentation or source code. |
 | [guess] | Inference that nothing has tested. |
 
-No manifest here has been applied to a cluster. Envoy Gateway facts are for version 1.10.1. Behaviour of the operator and its server is design, because neither exists.
+No manifest here has been applied to a cluster; only the tenant rules of section 9 have been applied to an API server, with no gateway and no traffic. Envoy Gateway facts are for version 1.10.1. Behaviour of the operator and its server is design, because neither exists.
 
 ---
 
@@ -121,6 +121,9 @@ flowchart TB
 | `SecurityPolicy` on each protected Gateway | Platform team | `extAuth` to the server, with route metadata, a 1 s timeout and `503` on error. Every route on the Gateway is checked; a route with no `AuthPolicy` is denied | PLAN.md, Iteration 1 |
 | `ReferenceGrant` in the server's namespace | Platform team | Lets the Gateway's policy name the server's `Service` | PLAN.md, Iteration 1 |
 | Admission rule in application namespaces | Platform team | Only the operator writes `SecurityPolicy`; `EnvoyExtensionPolicy` and `Backend` are platform-only; no `HTTPRoute` filter may name an `X-Auth-` header | PLAN.md, Iteration 1; not written or run |
+| Application `ClusterRole` and a `RoleBinding` per namespace | Platform team | The account that deploys an app writes only its own namespace's app objects | PLAN.md, Iteration 1; run [run] |
+| Ownership list on each `Namespace` (*proposed* annotation `auth.example.dev/routes`) | Platform team | The hostnames and path prefixes the namespace owns | PLAN.md, Iteration 1 |
+| `ValidatingAdmissionPolicy` on `HTTPRoute` | Platform team | Refuses a route outside the ownership list | PLAN.md, Iteration 1; run [run] |
 | `ClientTrafficPolicy` on each Gateway | Platform team | `headers.earlyRequestHeaders.remove` drops `X-Auth-Subject`, `X-Auth-Roles`, `X-Auth-Scopes` before any filter | PLAN.md, Iteration 1 (**G16**) |
 | `EnvoyProxy` with `filterOrder` | Platform team | Puts `oauth2` before `ext_authz` | PLAN.md, Iteration 6 |
 | `SecurityPolicy` on a login route | Operator, owned | `oidc`, with the `extAuth` settings repeated, because it replaces the Gateway's policy | PLAN.md, Iteration 6 |
@@ -196,7 +199,7 @@ No `AuthPolicy` field is copied into a `SecurityPolicy`, and Envoy's `authorizat
 | `displayName` | Client name | — |
 | `clientID` | Client ID (precedence: `spec.clientID`, then the ID recorded in `status`, then `metadata.uid`) | Secret key `client-id` |
 | `type`: `Web`, `SPA`, `Native`, `Service` | Confidential or public client; grant types | `client-secret` for `Web` and `Service` only |
-| `redirectURIs` | Redirect URIs, limited by `allowedRedirectHosts` | — |
+| `redirectURIs` | Redirect URIs, limited by `allowedRedirectHosts` and, for `https`, by the namespace's ownership list | — |
 | `scopes` | Client scopes | — |
 | `credentialsSecret` | — | Name of the application Secret |
 | `deletionPolicy`: `Delete` (default), `Retain` | Client deleted or kept | Finalizer |
@@ -451,7 +454,7 @@ sequenceDiagram
 
   T->>K: apply AuthApplication
   K->>O: watch event
-  Note over O: allowedNamespaces, allowedRedirectHosts,<br/>extensions, capabilities
+  Note over O: allowedNamespaces, allowedRedirectHosts,<br/>ownership list, extensions, capabilities
   O->>I: look up the client ID, if the guards pass
   I-->>O: absent, marked or unmarked
   alt A guard fails
@@ -491,7 +494,7 @@ flowchart LR
 
 ## 8. Who may write what, and where secrets live
 
-PLAN.md names owners but defines no RBAC. The table is the intent that its ownership and safeguards imply; the "must not" cells that carry security weight are in **G22**.
+PLAN.md defines the application team's role (section 9); the other writers' rights are not defined. The table is the intent that its ownership and safeguards imply; the "must not" cells that carry security weight are in **G22**.
 
 | Object | Platform team | Application team | Operator | Terraform |
 |---|---|---|---|---|
@@ -500,7 +503,8 @@ PLAN.md names owners but defines no RBAC. The table is the intent that its owner
 | `AuthPolicy`, `AuthApplication` | write | write, own namespace | status, finalizer | — |
 | `SecurityPolicy` | write, on the Gateway | **must not** (admission rule) | write, on login routes | — |
 | `Gateway`, `ClientTrafficPolicy`, `EnvoyProxy`, `ReferenceGrant` | write | **must not** | — | — |
-| `HTTPRoute`, `Deployment` | — | write | read | — |
+| `HTTPRoute`, `Deployment` | — | write, own namespace, routes inside the ownership list | read | — |
+| `Namespace` and its ownership list | write | **must not** | read | — |
 | Clients at the identity provider | — | — | write, marked ones | other clients |
 | OpenFGA store per team, model, base tuples | — | — | read | write |
 | Relation tuples at run time | — | application SDK | — | — |
@@ -640,15 +644,99 @@ spec:
       authorizationModelID: 01EXAMPLEMODEL0000000000000
 ```
 
-**Warning: any namespace could otherwise capture a hostname.** With one shared listener and `from: All`, another team's `HTTPRoute` for the same hostname with a more specific path received the victim's users' tokens [run]. One listener per tenant hostname is the proposed fix, and **it is not proven**: the lab's standalone mode refused the legitimate route as well. Test it on a `kind` cluster before relying on it. It makes the platform add a listener per hostname, and beyond 64 listeners an admission rule on hostnames is needed [read].
+### Keeping teams apart
 
-### Written by the application team
+Three rules: a team writes only its own namespace, its routes stay inside what the platform gave that namespace, and its redirect URIs do too.
 
 ```yaml
 apiVersion: v1
 kind: Namespace
-metadata: {name: team-docs, labels: {auth: enabled}}   # who sets this label: G22
+metadata:
+  name: team-docs
+  labels: {auth: enabled}
+  annotations: {auth.example.dev/routes: "docs.example.com/"}   # what this team owns; proposed
 ---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: app-team}
+rules:
+  - apiGroups: [auth.example.dev]
+    resources: [authpolicies, authapplications]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [httproutes]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [""]
+    resources: [services, configmaps, secrets]      # Helm keeps its release in Secrets
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    verbs: [get, list, watch, create, update, patch, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding                                   # never a ClusterRoleBinding
+metadata: {name: app-team, namespace: team-docs}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: app-team}
+subjects:
+  - {kind: ServiceAccount, name: deployer, namespace: team-docs}   # the account Helm runs as
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: route-ownership}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [gateway.networking.k8s.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [httproutes]
+  variables:
+    - name: owned             # "host/prefix" entries the platform gave this namespace
+      expression: >-
+        namespaceObject.metadata.?annotations[?"auth.example.dev/routes"].orValue("")
+        .split(",").filter(e, e != "")
+  validations:
+    - expression: "has(object.spec.hostnames) && size(object.spec.hostnames) > 0"
+      message: "an HTTPRoute must name its hostnames"
+    - expression: >-
+        !has(object.spec.hostnames) || object.spec.hostnames.all(h,
+          has(object.spec.rules) && object.spec.rules.all(r,
+            has(r.matches) && size(r.matches) > 0 && r.matches.all(m,
+              has(m.path) && m.path.type != "RegularExpression" &&
+              variables.owned.exists(e,
+                h + m.path.value == e ||
+                (h + m.path.value).startsWith(e.endsWith("/") ? e : e + "/")))))
+      message: "this namespace does not own every hostname and path of the route"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: route-ownership}
+spec:
+  policyName: route-ownership
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:        # every namespace but the platform's
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: [gateway, auth-system]
+```
+
+On the API server described under the marks [run]: the deployment account could create an `AuthPolicy` and an `HTTPRoute` in `team-docs`, and neither in another namespace, and could not create a `SecurityPolicy`, `AuthProvider`, `ReferenceGrant`, `GRPCRoute` or `ClusterAuthProvider`, or patch its `Namespace`. The admission rule accepted routes inside the list and refused another hostname, a wildcard, no hostname, `/cartx` or `/` when only `/cart` is owned, one match or rule outside the list, a regular expression, and any route from a namespace with no list. The operator's redirect check and overlap report do not exist yet.
+
+- The admission rule judges a route when it is written. A route that stops fitting after the list shrinks is denied by the server (*proposed*).
+- A hostname shared by path shares the browser origin and cookies, so an application with login needs its own hostname.
+- A deployment account bound across all namespaces, as a single CI or GitOps account often is, defeats the role.
+
+**Hostname capture.** With one shared listener and `from: All`, another team's `HTTPRoute` for the same hostname with a more specific path received the victim's users' tokens [run]. The admission rule above now refuses that route at apply; this has not been tried with a gateway and traffic. The one listener per tenant hostname in the example stays **not proven**: the lab's standalone mode refused the legitimate route as well. Beyond 64 listeners it cannot be used [read].
+
+### Written by the application team
+
+```yaml
 apiVersion: apps/v1
 kind: Deployment
 metadata: {name: docs, namespace: team-docs}
@@ -826,6 +914,7 @@ The last column says where each stands: "decided" is in PLAN.md, "proposed" is n
 | **G12** | The subject's form in a check (such as `user:<sub>`), how roles and groups become contextual tuples, and Permify's identifiers are not given. | 3, 5 | Subject form proposed in section 6 |
 | **G18** | Status codes are not stated for a rejected path, an unreachable JWKS and a server without configuration. | 1, 2 | Proposed codes in section 4 |
 | **G19** | How configuration travels from operator to server, how each replica gets them, and how the server authenticates the sender are not given. | 1 | Decided: the server reads saved objects. Still open: how replicas report the version they loaded, and read access |
+| **G25** | A redirect URI with a custom scheme, used by `Native` apps, has no owner to check against. | 6 | Open |
 
 ### Behaviour that is missing or contradicts
 
@@ -849,7 +938,7 @@ The last column says where each stands: "decided" is in PLAN.md, "proposed" is n
 |---|---|---|---|
 | **G4** | An application team's `AuthProvider` can name its own issuer or webhook, so the team decides which tokens its route accepts, and makes the data plane call an address it chose. An `AuthzEngine` override can point at an engine that allows everything. PLAN.md gives no guard. | 1, 3 | Proposed: overrides off by default, section 8 and 12 |
 | **G15** | The ownership marker is not said to identify *which* resource owns a client. With `spec.clientID`, or an edited published Secret, one namespace could take over a client the operator made for another. | 6 | Proposed marker in section 3 |
-| **G22** | A route-level `SecurityPolicy` overrides a Gateway-level one, a rule-level one overrides a route-level one, and between two on one target the older wins. Anyone who can write `SecurityPolicy` in the app namespace can remove protection. Whoever can label a namespace can pass `namespaceSelector`. No RBAC or admission rule is stated. | 1 | Decided: Gateway check and admission rule |
+| **G22** | A route-level `SecurityPolicy` overrides a Gateway-level one, a rule-level one overrides a route-level one, and between two on one target the older wins. Anyone who can write `SecurityPolicy` in the app namespace can remove protection. Whoever can label a namespace can pass `namespaceSelector`. No RBAC or admission rule is stated. | 1 | Decided: Gateway check, admission rules, an application role and an ownership list per namespace |
 | **G23** | The operator writes Secrets across application namespaces. Whether it may overwrite an existing Secret of the same name is not stated. | 6 | Proposed: create only, update by owner UID |
 
 ---
@@ -860,7 +949,9 @@ One proxy and one server process serve every team; each team has its own relatio
 
 | Risk | Rule |
 |---|---|
-| Another team's route takes your hostname | A listener per tenant hostname (not proven, section 9) and an admission rule on hostnames |
+| Another team's route takes your hostname or path | The ownership list and its admission rule (section 9) |
+| A team writes another team's resources | The application role, bound per namespace |
+| A team names another's host as a redirect URI | Redirect URIs stay inside the ownership list |
 | Someone adds a policy over the Gateway's, or a route that forges `X-Auth-` headers [run] | The admission rule of section 2. A route without an `AuthPolicy` is denied |
 | A team's own provider decides who gets into its route, or reaches platform Secrets | Overrides off by default; local Secret references only; every cache key starts with the provider UID; `namespaceSelector` applies to overrides too |
 | A team gives itself another app's scope | `allowedScopes` and `allowedTypes` per namespace |
@@ -911,7 +1002,7 @@ Envoy's path defaults already normalise `..` and redirect `%2f` before the serve
 
 ## 15. Decisions
 
-The project owners chose these after the reviews. PLAN.md carries them.
+The project owners chose D1 to D8 after the reviews and asked for D9 later. PLAN.md carries them.
 
 | # | Decision | What it costs |
 |---|---|---|
@@ -923,6 +1014,7 @@ The project owners chose these after the reviews. PLAN.md carries them.
 | **D6** | Every rule that covers a request must allow it | Adding a rule can lock users out |
 | **D7** | No bypass when the engine is down | An engine outage is an outage of every enforced route |
 | **D8** | Corrections: a lost namespace is denied at once; webhook `401` is `401`; runtime secrets are named, not "none"; client ID from `status`; portability against every provider type; Envoy's array-claim copy; Keystone cache per provider; a local decision command | One reason for the own server now rests on header format alone |
+| **D9** | Teams are kept apart by a role per namespace, an ownership list of hostnames and path prefixes, and redirect URIs inside it | The platform maintains the list; a shared hostname still shares cookies |
 
 Unchanged: a role name with a comma denies the request, and 100 tuples stays a hard limit. Dropping names a policy does not use would change what `X-Auth-Roles` promises and can widen access in a model with exclusion.
 
@@ -965,7 +1057,7 @@ Unchanged: a role name with a comma denies the request, and 100 tuples stays a h
 | No versions or upgrade path | Platform 9 | Taken: section 13 |
 | Nothing to look at at 3 AM | Platform 10 | Taken: section 13; **D7** |
 | A team's provider reaches platform Secrets | Security 1 | Taken: sections 8 and 12 |
-| Hostname capture | Security 2 | Taken in section 9; the fix is not proven |
+| Hostname capture | Security 2 | Taken: **D9** in section 9; not tried with traffic |
 | A team grants itself any scope | Security 3 | Taken: sections 3 and 12 |
 | Token replay between apps | Security 4 | **D3**; expiry, algorithm and token type in section 3 |
 | `SecurityPolicy` rules alone leave routes open | Security 5 | Taken: **D2** with the admission rule in place of a Gateway deny-all |

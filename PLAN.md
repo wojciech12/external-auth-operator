@@ -160,6 +160,8 @@ Unlike ESO, which runs asynchronously on the control plane, authentication and a
 | Request matching no rule | Denied with `403`. The operator's `ext_authz` server denies by default, and a `relation` rule covers only the methods and path it names. A route it has no `AuthPolicy` for is denied too. |
 | Two rules cover one request | Every covering rule must allow it. "Either of these" is written inside one rule with `anyOf`, and `status` warns about overlapping rules. |
 | A team's own policy replaces the Gateway check | An admission rule lets only the operator write `SecurityPolicy` in application namespaces, keeps `EnvoyExtensionPolicy` and `Backend` to the platform, and refuses `HTTPRoute` filters that name an `X-Auth-` header. |
+| A team writes another team's resources | The account that deploys an application is bound, in its own namespace only, to a role that covers `AuthPolicy`, `AuthApplication`, `HTTPRoute` and workload objects, and no gateway or cluster-wide kind. |
+| A team takes another's hostname or path | The platform lists on each namespace the hostnames and path prefixes it owns. An admission rule refuses an `HTTPRoute` outside the list, and the operator refuses a redirect URI outside it. A namespace with no list owns nothing. |
 | Token replayed at another application | Each `AuthPolicy` names its own `audience`, and the server removes `Authorization` before the application sees it unless the policy asks to keep it. |
 | One team writes another's relations | Each team has its own store, and teams share no write key (Iterations 3 and 5). |
 | Path normalization bypass | Enable Envoy `normalize_path` and `merge_slashes`. Reject paths with `..` or encoded slashes (`%2f`) in `ext_authz` before any OpenFGA object ID is extracted. |
@@ -187,6 +189,11 @@ Every iteration ends with property-based tests (Hegel) and a live test. A live t
 - Implement a `FieldIndexer` for 1-to-N fan-out reconciliation, and validate `namespaceSelector`.
 - Implement the capability check of section 5: a policy that uses an `Unsupported` field gets `Accepted=False`, and a refused policy follows rule 1 of section 5 (last good configuration, or denied). The static provider's declared capabilities can be configured, so a test can mark a field `Unsupported`.
 - The platform applies, once to each Gateway that serves protected routes: a `SecurityPolicy` on the `Gateway` with `extAuth` (`includeRouteMetadata: true`, `failOpen: false`, `timeout: 1s`, `statusOnError: 503`); the `ReferenceGrant` that lets it reach the server; the admission rule of section 6; and a `ClientTrafficPolicy` whose `headers.earlyRequestHeaders.remove` lists the three contract headers. Envoy removes them before any filter runs, so the headers that `ext_authz` sets afterwards reach the application ([early request headers](https://gateway.envoyproxy.io/docs/tasks/traffic/http-request-headers/)). The operator writes none of these; the live test applies them.
+- **Tenant separation.** The platform applies three things, and the operator checks the third:
+  - One application role, bound with a `RoleBinding` in each application namespace to the account that deploys there. It grants `AuthPolicy`, `AuthApplication`, `HTTPRoute` and workload objects, and no other route kind, gateway kind, provider, engine or `Namespace`. A deployment account with rights in every namespace defeats it.
+  - An ownership list on each `Namespace`: an annotation `routes` under the operator's API group, holding comma-separated `hostname/path-prefix` entries, such as `docs.example.com/` or `shop.example.com/cart`. Only the platform writes it. Entries of two namespaces must not overlap, and the operator reports two that do.
+  - A `ValidatingAdmissionPolicy` that refuses an `HTTPRoute` that names no hostname, has a hostname or path match outside its namespace's entries, or uses a regular-expression path. The server denies a route that no longer fits the list, as it does for a namespace that leaves the `namespaceSelector`.
+  - Sharing one hostname between namespaces by path separates routes, not browsers: they share the origin and its cookies. An application with login needs a hostname of its own.
 - Each role and scope rule names the HTTP methods and path it covers, so that a later step can remove the rules that cover one method only (Iteration 4).
 - A local command takes a policy, a caller and a request, and prints the decision and its reason, using the same `pkg/auth` code as the server.
 - Implement a thread-safe `Registry` and the Envoy gRPC `ext_authz` server. The server fills the `Registry` from the saved configuration objects, finds the policy from Envoy's route metadata, denies a route it does not know, strips the three contract headers, rejects unnormalized paths, rejects role and scope names containing a comma or a control character, and injects the normalized `X-Auth-Subject`, `X-Auth-Roles` and `X-Auth-Scopes` headers (contract in section 8).
@@ -197,12 +204,13 @@ Every iteration ends with property-based tests (Hegel) and a live test. A live t
 - *Header and path security invariants:* assert that client-supplied `X-Auth-*` contract headers are always overwritten on `200 OK`, that paths containing `..` or `%2f` are rejected, and that a role or scope name containing a comma or a control character is denied and counted, never split.
 - *Capability invariants:* generate policies that use an `Unsupported` field. Assert that no allow is saved for them, and that a refused policy leaves the last good configuration or a denied route.
 - *Namespace isolation:* generate random namespace labels and `namespaceSelector` rules. Assert that unauthorized namespaces are always rejected with `Ready=False` and a denied route, also when they were authorized before.
+- *Route ownership:* generate ownership lists and routes. Assert that a route is accepted only when every hostname and path match lies inside an entry on whole segments, that a namespace with no list owns nothing, that overlapping entries are reported, and that the admission rule and the operator agree.
 
 **Live test**
 
 - `kind` cluster, Envoy Gateway and an HTTP echo backend.
 - Apply one `ClusterAuthProvider` (`static`) whose declared capabilities mark one field `Unsupported`, and three routes with their `AuthPolicy` resources: one in a namespace matching the `namespaceSelector`, one in a namespace that does not match, and one whose policy uses the `Unsupported` field.
-- Expected results: a request with no token gets `401`, and `200` on a `public` rule. A valid token for the matching namespace gets `200`, with the three headers injected and a spoofed `X-Auth-Roles` removed. The non-matching namespace gets `403` from its `Ready=False` policy, the refused policy's route gets `403`, and a fourth route with no `AuthPolicy` gets `403`. None of these reaches the backend. With the operator stopped, the server is restarted and gives the same results.
+- Expected results: a request with no token gets `401`, and `200` on a `public` rule. A valid token for the matching namespace gets `200`, with the three headers injected and a spoofed `X-Auth-Roles` removed. The non-matching namespace gets `403` from its `Ready=False` policy, the refused policy's route gets `403`, and a fourth route with no `AuthPolicy` gets `403`. None of these reaches the backend. As one team's deployment account, creating an `AuthPolicy` or `HTTPRoute` in another team's namespace is forbidden, and a route for a hostname or path the namespace does not own is refused at apply. With the operator stopped, the server is restarted and gives the same results.
 
 ### Iteration 2: Production and staging authentication adapters (`oidc`, `keystone`, `webhook`)
 
@@ -313,6 +321,7 @@ Every iteration ends with property-based tests (Hegel) and a live test. A live t
   - The operator writes an ownership marker on every client it creates. An existing client without the marker gives `Accepted=False` with reason `ExternalObjectExists`. Taking over an existing client needs `policy.allowAdoption`, whose default is `false`.
   - The operator deletes only clients that carry its marker.
   - `policy.allowedNamespaces` limits which namespaces may create clients. `policy.allowedRedirectHosts` limits which hosts may appear in `redirectURIs`. `policy.allowExtensions` is `false` by default, so `extensions.<provider>` is refused until it is set.
+  - Every `https` redirect URI must also lie inside the ownership list of its namespace (Iteration 1). `allowedRedirectHosts` is set per provider, so on its own it would let one allowed team name another's host. A loopback redirect of a `Native` client needs only `allowedRedirectHosts`.
 - **The Secret keys match what Envoy Gateway's OIDC login reads** ([OIDC task](https://gateway.envoyproxy.io/docs/tasks/security/oidc/)): `client-id` and `client-secret` for confidential clients, and `issuer-url`. Endpoints come from OIDC discovery at the issuer.
 - **Login through the gateway.** For a route with login, the operator writes a route-level `SecurityPolicy` with the `oidc` filter, reading the Secret above. It replaces the Gateway's policy for that route, so the operator repeats the `extAuth` settings in it, and the platform adds a `ReferenceGrant` for that namespace. In Envoy Gateway's default filter order, `ext_authz` runs before `oauth2`, so the platform sets `EnvoyProxy` `filterOrder` to place `oauth2` before `ext_authz`, which the operator requires. The operator also sets `forwardAccessToken`, so that the access token reaches the operator's `ext_authz` server, which must verify it ([extension API reference](https://gateway.envoyproxy.io/docs/api/extension_types/)).
 - **One `ClusterAuthProvider` holds both kinds of settings, and they stay apart:**
@@ -329,12 +338,12 @@ Every iteration ends with property-based tests (Hegel) and a live test. A live t
 - The client ID follows the precedence above in every generated combination.
 - No application Secret exists before the provider client does.
 - Deleting an `AuthApplication` with `deletionPolicy: Delete` removes the client it owns. With `Retain`, it does not. A client without the ownership marker is never deleted.
-- An `AuthApplication` in a namespace outside `allowedNamespaces`, with a redirect host outside `allowedRedirectHosts`, or with `extensions` while `allowExtensions` is `false`, is refused.
+- An `AuthApplication` in a namespace outside `allowedNamespaces`, with a redirect host outside `allowedRedirectHosts`, or with `extensions` while `allowExtensions` is `false`, is refused. So is one with an `https` redirect URI outside its namespace's ownership list.
 - An `AuthApplication` with a field its provider cannot apply is refused unless that field is listed in `allowUnsupported`. A listed field is left out: the client is created without it, and the status names the field. Listing `pkce` or `loginAccess` is refused.
 
 **Live test**
 
-- `kind` with Keycloak and the `EnvoyProxy` `filterOrder` set as above. An `AuthApplication` creates a client. A browser without a token is redirected to the Keycloak login through the gateway, the login succeeds, and the backend receives the three contract headers and no login logic.
+- `kind` with Keycloak and the `EnvoyProxy` `filterOrder` set as above. An `AuthApplication` creates a client. A browser without a token is redirected to the Keycloak login through the gateway, the login succeeds, and the backend receives the three contract headers and no login logic. An `AuthApplication` that names another namespace's host as a redirect is refused.
 
 ---
 
