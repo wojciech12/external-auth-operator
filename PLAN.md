@@ -208,14 +208,14 @@ Every iteration ends with property-based tests (Hegel) and a live test. A live t
   - *Okta:* Okta's org authorization server issues ID tokens with a `groups` claim, and its access tokens are not intended for validation by your own apps ([authorization servers](https://developer.okta.com/docs/concepts/auth-servers/)). Access tokens with a `groups` claim need a custom authorization server ([groups claim guide](https://developer.okta.com/docs/guides/customize-tokens-groups-claim/main/)), which needs Okta's API Access Management, an optional add-on in production environments. The `claimMapping` maps the group claim to roles, and Okta's [expression language](https://developer.okta.com/docs/reference/okta-expression-language/) and [federated claims](https://developer.okta.com/docs/guides/federated-claims/main/) shape the values.
 - **`KeystoneProvider`:** the caller's Keystone token arrives in the incoming `X-Auth-Token` request header. The gateway strips only the three contract headers of section 8, so `X-Auth-Token` reaches `ext_authz`, which reads it before anything else. It then calls `GET /v3/auth/tokens` on the Identity v3 API ([reference](https://docs.openstack.org/api-ref/identity/v3/)), with the operator's own service credential in `X-Auth-Token` (from a Secret referenced by `ClusterAuthProvider`) and the caller's token in `X-Subject-Token`. It uses the timeout and cache from section 6. Role-to-scope synthesis is declared per Keystone role in `ClusterAuthProvider`, and the capability `roles` is `Emulated` on this backend. Keystone's validation is the only check the plan relies on, as the token overview recommends.
 - **`WebhookProvider`:** calls a configured HTTP endpoint with the token and expects a JSON principal with `subject`, `roles` and `scopes`. A timeout, a non-200 answer or a malformed body denies the request with `503` (for a provider that cannot answer) and never produces a partial principal.
-- **`status.portability`:** each `AuthPolicy` reports `Portable`, `PortableWithEmulation` or `NotPortable` (section 5, rule 3), from the declared capabilities of the configured provider. The engine's capabilities join the computation in Iteration 3.
+- **`status.portability`:** each `AuthPolicy` reports `Portable`, `PortableWithEmulation` or `NotPortable` (section 5, rule 3), from the declared capabilities of every configured provider. The engine's capabilities join the computation in Iteration 3.
 
 **Hegel property-based tests**
 
 - The `claimMapping` gives the same principal for a JSON array and for the equivalent space-delimited string.
 - Within the cache TTL, a Keystone decision is the same for the same token. The cache entry ends at the token's `expires_at`, so a test never expects acceptance after expiry.
 - A malformed or partial webhook response never produces a principal. The request is denied.
-- `status.portability` matches the declared capabilities: `Portable` when every field is `Supported`, `PortableWithEmulation` with the `Emulated` fields listed when some are `Emulated`, and `NotPortable` with the `Unsupported` field listed when one is.
+- For generated sets of several providers with different declared capabilities, `status.portability` is `Portable` when every field is `Supported` on every provider, `PortableWithEmulation` when some field is `Emulated` and none is `Unsupported`, and `NotPortable` when one is `Unsupported`. In each non-`Portable` result, the status names each field and each provider that causes it.
 
 **Live test**
 
@@ -257,7 +257,7 @@ Every iteration ends with property-based tests (Hegel) and a live test. A live t
 
 - `AuthPolicy.spec.enforcementMode` is `audit` or `enforce`. It applies to the `relation` rule only.
 - In `audit` mode, the relation result is computed and logged, and a metric counts disagreements with the roles-and-scopes decision. The response follows the roles-and-scopes decision.
-- In `enforce` mode, a request that a role or scope rule covers is allowed only when both the roles-and-scopes decision and the relation decision allow it. A request that no role or scope rule covers is decided by the relation rule alone when the relation rule covers it, and is denied by default otherwise. An engine error denies with `503`, and a principal over the tuple limit is denied with `403`. Both are counted.
+- In `enforce` mode, coverage decides which checks apply. A role or scope rule covers a request when it names that method and path; the relation rule covers only `GET` and `DELETE` on `/v1/{type}/{id}`. When both kinds cover a request, both decisions must allow it. When only one kind covers it, that one decides. When neither covers it, the request is denied by default. An engine error denies with `503`, and a principal over the tuple limit is denied with `403`. Both are counted.
 - Moving to `enforce` is a change of one field. The operator pushes the change as a validated snapshot, and the last-known-good configuration stays in place if the change is invalid.
 - **Finishing the move.** After the enforce data shows no unexpected denials, the application removes its role and scope rules in a final written step. The step removes only the role and scope rules that cover `GET` and `DELETE` on `/v1/{type}/{id}`, which the relation rule now decides. Role and scope rules that cover other methods, such as lists and writes, stay, because the relation rule does not cover them. The operator accepts the removal as a normal change to the `AuthPolicy`, and the step is listed in the application team's runbook. Until that step, the role and scope rules stay in force, so a mistake in the relation model still fails closed.
 - Prometheus alert for any production `AuthPolicy` that stays in `audit` longer than the allowed migration window (section 6).
@@ -265,14 +265,14 @@ Every iteration ends with property-based tests (Hegel) and a live test. A live t
 **Hegel property-based tests**
 
 - In `enforce` mode, a denied relation check always gives `403`, and an engine error always gives `503`.
-- In `enforce` mode, a request that a role or scope rule covers is allowed only when both the roles-and-scopes decision and the relation decision allow it. A request that no role or scope rule covers is allowed only when the relation rule covers it and allows it.
+- In `enforce` mode, a request covered by both kinds of rule is allowed only when both decisions allow it. A request covered by only one kind is allowed only when that decision allows it. A request covered by neither is denied.
 - The disagreement counter equals the number of generated requests where the two decisions differ.
 - A change from `audit` to `enforce` keeps the last-known-good snapshot if the change is invalid.
 
 **Live test**
 
 - Apply a policy in `audit` mode. Requests that the relation check would deny return `200`, and the disagreement is logged and counted.
-- Change the same policy's `enforcementMode` to `enforce`. The same requests now return `403`, and the rest of the manifest is unchanged. A user who has the relation but not the role also gets `403`.
+- Change the same policy's `enforcementMode` to `enforce`. The same requests now return `403`, and the rest of the manifest is unchanged. A user who has the relation but not the role also gets `403`. A list or write that its role rule allows still gets `200`, because only the role rule covers it.
 - Take the final written step. The `GET` and `DELETE` role and scope rules are removed, the relation rule alone decides those requests, and the requests that were allowed keep `200`; the user who has the relation but not the role now gets `200`. A list or write on the same route keeps its role rule and its result.
 
 ### Iteration 5: Permify engine (`ClusterAuthzEngine` of type `permify`)
@@ -324,7 +324,7 @@ Every iteration ends with property-based tests (Hegel) and a live test. A live t
 - No application Secret exists before the provider client does.
 - Deleting an `AuthApplication` with `deletionPolicy: Delete` removes the client it owns. With `Retain`, it does not. A client without the ownership marker is never deleted.
 - An `AuthApplication` in a namespace outside `allowedNamespaces`, with a redirect host outside `allowedRedirectHosts`, or with `extensions` while `allowExtensions` is `false`, is refused.
-- An `AuthApplication` with a field its provider cannot apply is refused unless that field is listed in `allowUnsupported`. A listed field is applied without the field, and the status names it. Listing `pkce` or `loginAccess` is refused.
+- An `AuthApplication` with a field its provider cannot apply is refused unless that field is listed in `allowUnsupported`. A listed field is left out: the client is created without it, and the status names the field. Listing `pkce` or `loginAccess` is refused.
 
 **Live test**
 
@@ -397,7 +397,7 @@ Applications depend on the three headers and on nothing else from the token. The
 
 - The Authorino spike (section 9.3).
 
-The meaning of `enforce` for role and scope rules is settled: both decisions apply while a role or scope rule covers a request, the relation decision alone applies when none does, and the application removes its role and scope rules last, in a written step (section 7, Iteration 4).
+The meaning of `enforce` for role and scope rules is settled: coverage decides which checks apply (when both kinds cover a request, both must allow it; when only one covers it, that one decides; when neither does, it is denied), and the application removes its role and scope rules last, in a written step (section 7, Iteration 4).
 
 ---
 
