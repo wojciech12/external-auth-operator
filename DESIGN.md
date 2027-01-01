@@ -1,8 +1,8 @@
 # Auth Operator — Design: from CRDs to the services behind them
 
-This document draws how each resource in [PLAN.md](PLAN.md) becomes Kubernetes objects, Envoy Gateway configuration, data-plane state and calls to outside services. PLAN.md decides what is built. Where this design needs something PLAN.md does not say, or finds two statements that do not agree, it is listed in [section 11](#11-gaps-and-contradictions) and left open.
+This document draws how each resource in [PLAN.md](PLAN.md) becomes Kubernetes objects, Envoy Gateway configuration, data-plane state and calls to outside services. PLAN.md decides what is built. Where this design needs something PLAN.md does not say, it is listed in [section 11](#11-gaps-and-contradictions).
 
-It was reviewed adversarially by an application developer (the primary stakeholder), a platform engineer and a security reviewer. [Section 15](#15-decisions-for-the-project-owners) lists the choices only the project owners can make. [Section 16](#16-review-findings) answers every finding. Until those choices are made, the drawings follow PLAN.md.
+It was reviewed adversarially by an application developer (the primary stakeholder), a platform engineer and a security reviewer. The project owners then made the choices in [section 15](#15-decisions), which PLAN.md and these drawings now follow. [Section 16](#16-review-findings) answers every finding.
 
 **Marks used here**
 
@@ -30,8 +30,8 @@ flowchart LR
   end
   subgraph k8s["Kubernetes API"]
     CRD["Auth operator CRDs"]
-    PLAT["Gateway, EnvoyProxy,<br/>ClientTrafficPolicy,<br/>Gateway deny-all"]
-    GEN["SecurityPolicy, Secrets"]
+    PLAT["Gateway, EnvoyProxy,<br/>ClientTrafficPolicy,<br/>Gateway SecurityPolicy"]
+    GEN["Saved configuration,<br/>login SecurityPolicy, Secrets"]
   end
   subgraph cp["Control plane"]
     OP["operator"]
@@ -39,7 +39,7 @@ flowchart LR
   EGC["Envoy Gateway controller"]
   subgraph path["Request path"]
     GW["Envoy proxy"]
-    EXT["ext_authz server<br/>Registry snapshot ◇"]
+    EXT["ext_authz server<br/>Registry ◇"]
     APP["Application"]
   end
   subgraph out["Outside services"]
@@ -54,7 +54,7 @@ flowchart LR
   AT --> CRD
   CRD --> OP
   OP --> GEN
-  OP -- "snapshot" --> EXT
+  GEN -- "watched by" --> EXT
   PLAT --> EGC
   GEN --> EGC
   EGC -- "xDS" --> GW
@@ -80,12 +80,12 @@ The operator never writes to OpenFGA, Permify or Keystone. It writes to an ident
 
 | CRD | Scope | Owner | How many | Becomes | Calls out to | From |
 |---|---|---|---|---|---|---|
-| `ClusterAuthProvider` | Cluster | Platform team | 1 per cluster (**G3**) | A provider in the snapshot's `Registry`; `status.capabilities` | `static`: none. `oidc`: discovery and JWKS. `keystone`: `/v3/auth/tokens`. `webhook`: its URL. Iteration 6: admin API | Iteration 1 |
+| `ClusterAuthProvider` | Cluster | Platform team | 1 per cluster (**G3**) | A provider in the server's `Registry`; `status.capabilities` | `static`: none. `oidc`: discovery and JWKS. `keystone`: `/v3/auth/tokens`. `webhook`: its URL. Iteration 6: admin API | Iteration 1 |
 | `AuthProvider` | Namespace | Application team (override) | Optional | The same, visible to its namespace only (**G4**) | Same as above | Iteration 1 |
 | `ClusterAuthzEngine` | Cluster | Platform team | 1 per cluster | An engine in the `Registry`; `status.capabilities` | OpenFGA, Permify, or none for `static-tuples` | Iteration 3 |
 | `AuthzEngine` | Namespace | Application team (override) | Optional | The same, for its namespace (**G4**) | Same as above | Iteration 3 |
-| `AuthPolicy` | Namespace | Application team | 1 per application or route | One owned `SecurityPolicy` on the route, and one policy entry in the snapshot | None itself | Iteration 1 |
-| `AuthApplication` | Namespace | Application team | 1 per OAuth client | A client at the identity provider, a staging Secret, an application Secret, and `oidc` login in the route's `SecurityPolicy` (**G6**) | Identity provider admin API | Iteration 6 |
+| `AuthPolicy` | Namespace | Application team | 1 per application or route | One saved configuration object, which the server reads. No `SecurityPolicy` of its own unless the route has login | None itself | Iteration 1 |
+| `AuthApplication` | Namespace | Application team | 1 per OAuth client | A client at the identity provider, a staging Secret, an application Secret, and a route-level `SecurityPolicy` with `oidc` login (**G6**) | Identity provider admin API | Iteration 6 |
 
 ```mermaid
 flowchart TB
@@ -106,8 +106,8 @@ flowchart TB
   AP --> REG
   CAE --> REGE["Registry: engines"]
   AE --> REGE
-  POL --> SP["SecurityPolicy<br/>extAuth on the HTTPRoute"]
-  POL --> ENT["Registry: policy entry ◇"]
+  POL --> ENT["Saved configuration object ◇"]
+  ENT --> REG2["Registry: policy entry"]
   AAPP --> CL["Client at the provider"]
   AAPP --> STG["Staging Secret<br/>operator namespace"]
   AAPP --> SEC["Secret in app namespace"]
@@ -118,12 +118,13 @@ flowchart TB
 
 | Object | Written by | Purpose | Status |
 |---|---|---|---|
-| Deny-all `SecurityPolicy` on each Gateway | Platform team | A route with no applied policy of its own is denied [run] | Recommended; PLAN.md allows it and does not require it (**D2**) |
-| Admission rule in application namespaces | Platform team | Only the operator writes `SecurityPolicy`; `EnvoyExtensionPolicy` and `Backend` are platform-only; no `HTTPRoute` filter may name an `X-Auth-` header | *proposed*, not written or run |
+| `SecurityPolicy` on each protected Gateway | Platform team | `extAuth` to the server, with route metadata, a 1 s timeout and `503` on error. Every route on the Gateway is checked; a route with no `AuthPolicy` is denied | PLAN.md, Iteration 1 |
+| `ReferenceGrant` in the server's namespace | Platform team | Lets the Gateway's policy name the server's `Service` | PLAN.md, Iteration 1 |
+| Admission rule in application namespaces | Platform team | Only the operator writes `SecurityPolicy`; `EnvoyExtensionPolicy` and `Backend` are platform-only; no `HTTPRoute` filter may name an `X-Auth-` header | PLAN.md, Iteration 1; not written or run |
 | `ClientTrafficPolicy` on each Gateway | Platform team | `headers.earlyRequestHeaders.remove` drops `X-Auth-Subject`, `X-Auth-Roles`, `X-Auth-Scopes` before any filter | PLAN.md, Iteration 1 (**G16**) |
 | `EnvoyProxy` with `filterOrder` | Platform team | Puts `oauth2` before `ext_authz` | PLAN.md, Iteration 6 |
-| `SecurityPolicy` per `AuthPolicy` | Operator, owned | `extAuth` to the server; `oidc` for login; or deny-all | PLAN.md (**G17**) |
-| `ReferenceGrant` in the server's namespace | Not stated | Lets a `SecurityPolicy` in an app namespace name a `Service` in another namespace | Needed by Gateway API, not in PLAN.md (**G7**) |
+| `SecurityPolicy` on a login route | Operator, owned | `oidc`, with the `extAuth` settings repeated, because it replaces the Gateway's policy | PLAN.md, Iteration 6 |
+| Saved configuration objects (kind not chosen) | Operator | What the server reads, including the last working version of each resource | PLAN.md, section 3 |
 | `NetworkPolicy` or mTLS in front of the application | Not stated | Only the gateway reaches the application | Required by PLAN.md, no writer (**G8**) |
 
 ---
@@ -136,7 +137,7 @@ flowchart TB
 |---|---|---|
 | `type`: `static`, `oidc`, `keystone`, `webhook` | Which provider adapter the `Registry` builds ◇ | Data plane |
 | `issuer` | `iss` check and OIDC discovery. Iteration 6: `issuer-url` in the app Secret and `oidc.provider.issuer` in the `SecurityPolicy` | Data plane, operator |
-| `audience` | `aud` check (**D3**) | Data plane |
+| Audience | Moved to `AuthPolicy`: each application names its own | — |
 | Signature algorithm, expiry, token type | `exp` checked, algorithms pinned, an ID token refused as an access token (*proposed*; PLAN.md names only `iss` and `aud`) | Data plane |
 | Allowed Keystone project or domain IDs (*proposed*) | A token scoped elsewhere is refused, so a role in any project is not a role in every app | Data plane |
 | `policy.allowedScopes`, `policy.allowedTypes`, per namespace (*proposed*, empty by default) | Limits what an `AuthApplication` may ask for | Operator |
@@ -153,7 +154,7 @@ flowchart TB
 | Provider kind for the admin API (not given, **G11**) | Okta, FusionAuth and Keycloak are all `oidc` but have different admin APIs | Operator |
 | `namespaceSelector` (holder not stated, **G5**) | Which namespaces may use the provider | Operator |
 | `policy.allowAdoption`, `policy.allowedNamespaces`, `policy.allowedRedirectHosts`, `policy.allowExtensions` (holder not stated, **G5**) | Client registration guards | Operator |
-| `status.capabilities.roles`, `.scopes`, `.subject` | Capability check before any write | Operator |
+| `status.capabilities.roles`, `.scopes`, `.subject`, `.audience` | Capability check before anything is saved. A provider whose tokens carry no audience reports `audience: Emulated`, and none is checked | Operator |
 
 ### `ClusterAuthzEngine` and `AuthzEngine`
 
@@ -161,7 +162,7 @@ flowchart TB
 |---|---|---|
 | `type`: `openfga`, `static-tuples`, `permify` | Which engine adapter the `Registry` builds ◇ | Data plane |
 | Endpoint (*proposed* name) | Address of `Check` | Data plane |
-| Store ID and authorization model ID | Every OpenFGA `Check` | Data plane |
+| Per-namespace store ID and authorization model ID (*proposed* `stores`) | Every OpenFGA `Check` from that namespace; no entry refuses the `relation` rule | Data plane |
 | Permify schema and tenant identifiers (not given, **G12**) | Every Permify check | Data plane |
 | Engine API credential (not given, **G9**) | Authentication on `Check` | Data plane |
 | Static tuples (location not given, **G10**) | In-memory relations for Dev | Data plane |
@@ -171,19 +172,21 @@ flowchart TB
 
 | Field | Target | Read by |
 |---|---|---|
-| Route reference, *proposed* `targetRef` (**G1**) | `SecurityPolicy.spec.targetRefs`; `ownerReference` on that object | Operator, Envoy Gateway |
+| Route reference, *proposed* `targetRef` (**G1**) | The route name the server matches against Envoy's route metadata | Data plane |
 | Provider and engine reference (**G3**) | Which `Registry` entries the policy entry names | Operator, data plane |
-| Role and scope rules: methods, path, `anyOf`, `allOf` | Policy entry in the snapshot ◇ | Data plane |
-| `relation` rule: object type from the URL | `Check` object `type:id` | Data plane |
+| Rules: methods, path, `anyOf`, `allOf`, `access: public` or `authenticated` (*proposed* spelling) | Policy entry in the saved configuration ◇. Every covering rule must allow | Data plane |
+| `audience` | `aud` check | Data plane |
+| `forwardToken` (*proposed*, default `false`) | Whether `Authorization` reaches the application | Data plane |
+| `relation` rule: methods, path template, ID segment, declared object type | `Check` object `type:id` | Data plane |
 | `relation` rule: relation name | `Check` relation | Data plane |
 | `relation` rule: subject | Verified subject of the token, as the `Check` user (format **G12**) | Data plane |
 | Roles and groups of the principal | Contextual tuples, at most 100 (tuple shape **G12**) | Data plane |
-| `spec.enforcementMode`: `audit`, `enforce` | How the `relation` result affects the response | Data plane |
+| `relation` rule: `mode`, `audit` (default) or `enforce` | How that rule's result affects the response | Data plane |
 | `status` condition `Accepted` with reason, such as `UnsupportedField` | Feedback to the team | Person |
 | `status` condition `Ready` | `False` for a namespace outside the selector (**G13**) | Person |
 | `status.portability` | `Portable`, `PortableWithEmulation`, `NotPortable` with fields and providers | Person |
 
-No `AuthPolicy` field is copied into `SecurityPolicy.authorization`. The only use of Envoy's `authorization` is the deny-all policy with no rules. ◇
+No `AuthPolicy` field is copied into a `SecurityPolicy`, and Envoy's `authorization` is not used. ◇
 
 ### `AuthApplication`
 
@@ -191,7 +194,7 @@ No `AuthPolicy` field is copied into `SecurityPolicy.authorization`. The only us
 |---|---|---|
 | `providerRef` | Which admin API and credential | — |
 | `displayName` | Client name | — |
-| `clientID` | Client ID (precedence: `spec.clientID`, then the published Secret, then `metadata.uid`) | Secret key `client-id` |
+| `clientID` | Client ID (precedence: `spec.clientID`, then the ID recorded in `status`, then `metadata.uid`) | Secret key `client-id` |
 | `type`: `Web`, `SPA`, `Native`, `Service` | Confidential or public client; grant types | `client-secret` for `Web` and `Service` only |
 | `redirectURIs` | Redirect URIs, limited by `allowedRedirectHosts` | — |
 | `scopes` | Client scopes | — |
@@ -221,13 +224,13 @@ sequenceDiagram
   C->>G: GET /v1/document/42 with a token
   Note over G: Early removal of the three X-Auth headers
   G->>E: Check with all request headers and Envoy's route metadata
-  Note over E: Strip X-Auth headers again<br/>Reject .. and %2f<br/>Find the policy entry
+  Note over E: Strip X-Auth headers again<br/>Reject .. and %2f<br/>Find the policy of this route
   E->>I: Verify (cached JWKS, Keystone or webhook call)
   I-->>E: subject, roles, scopes
-  Note over E: Apply role and scope rules<br/>that cover method and path
+  Note over E: Check the audience, then every rule<br/>that covers method and path
   E->>Z: Check document 42, subject, contextual tuples
   Z-->>E: allowed
-  E-->>G: OK, set all three X-Auth headers, remove X-Auth-Token
+  E-->>G: OK, set the X-Auth headers, remove both token headers
   G->>A: Request with X-Auth-Subject, Roles, Scopes
   A-->>C: 200
 ```
@@ -262,7 +265,9 @@ sequenceDiagram
 
 ### Finding the policy
 
-The operator sets `extAuth.includeRouteMetadata: true`, and the server finds the policy from the route Envoy says it selected (`includeRouteMetadata` needs Envoy Gateway 1.8 [read]). A missing or unknown route is denied. A `contextExtensions` value is not used as the key, because whoever writes a `SecurityPolicy` can set it to another team's policy [run].
+The Gateway's `SecurityPolicy` sets `extAuth.includeRouteMetadata: true`, and the server finds the policy from the route Envoy says it selected (`includeRouteMetadata` needs Envoy Gateway 1.8 [read]). A route with no policy is denied. A `contextExtensions` value is not used as the key, because whoever writes a `SecurityPolicy` can set it to another team's policy [run].
+
+On a `public` rule no token is needed and no `X-Auth-` header is set. Where a second rule covers the same request, it must allow too, so a role rule on a broad path also closes a public page under it. `Authorization` is removed unless the policy sets `forwardToken`.
 
 ### Every outcome
 
@@ -271,7 +276,7 @@ The operator sets `extAuth.includeRouteMetadata: true`, and the server finds the
 | Allowed | `200` from the application | Server | Decision record |
 | No token, or an invalid or expired one | `401` | Server | Decision record |
 | Keystone answers `404` for the caller's token | `401` (*proposed*) | Server | Decision record |
-| Webhook answers `401` | `503` as PLAN.md has it; `401` recommended (**D8**) | Server | Decision record |
+| Webhook answers `401` | `401` | Server | Decision record |
 | Path segment with `;`, `%` or a control character, or an ID outside `A-Z a-z 0-9 . _ ~ -` | `400` (*proposed*; other characters in a fixed segment stay allowed) | Server | Yes |
 | No rule covers method and path | `403` | Server, deny by default | Decision record |
 | Role or scope rule fails | `403` | Server | Decision record |
@@ -286,12 +291,12 @@ The operator sets `extAuth.includeRouteMetadata: true`, and the server finds the
 | JWKS cannot be fetched and none is cached | `503` (*proposed*) | Server | Yes |
 | Server has no complete configuration | `503`, and the pod is not ready (*proposed*) | Server | Yes |
 | Server unreachable, or slower than the timeout | `503`, because the operator sets `timeout: 1s` and `statusOnError: 503`. Without them Envoy gives `403`, at once when refused and after 10 s when hung [run] | Envoy | Envoy metrics |
-| Refused new policy, or namespace not allowed | `403` | Envoy, deny-all `SecurityPolicy` ◇ | — |
-| Route with no applied policy, with the Gateway deny-all | `403` [run] | Envoy | Envoy metrics |
+| Refused new policy, or namespace not allowed | `403` | Server ◇ | Decision record |
+| Route with no `AuthPolicy` on a protected Gateway | `403` | Server ◇ | Decision record |
 
 Every callout deadline on one request must add up to less than the 1 s timeout, with a cap on concurrent calls per provider. The 1 s is a [guess] at a starting value.
 
-Each denial from the server carries a short reason code and a request ID (*proposed*). The server writes one decision record per request: request ID, route, policy UID and generation, configuration version, provider, subject, decision and reason, and never a token or header value. The deny-all answers only `RBAC: access denied` [read]; the team finds the reason with `kubectl describe`.
+Each denial from the server carries a short reason code and a request ID (*proposed*). The server writes one decision record per request: request ID, route, policy UID and generation, configuration version, provider, subject, decision and reason, and never a token or header value. The team finds the reason for a refused policy with `kubectl describe`.
 
 ---
 
@@ -303,7 +308,6 @@ sequenceDiagram
   participant U as Team
   participant K as Kubernetes API
   participant O as Operator
-  participant EG as Envoy Gateway
   participant E as ext_authz server
 
   U->>K: kubectl apply AuthPolicy
@@ -313,52 +317,49 @@ sequenceDiagram
     K->>O: watch event
     Note over O: namespaceSelector check<br/>capability check (section 5 of PLAN.md)<br/>portability
     alt Accepted
-      O->>E: push validated snapshot (transport G19)
+      O->>K: save the configuration object
+      K->>E: watch event
       E-->>E: swap Registry
-      O->>K: create or update SecurityPolicy
-      K->>EG: watch event
-      EG->>EG: program the Envoy proxy through xDS
-      EG->>K: SecurityPolicy Accepted, not Conflicted or Overridden
       O->>K: status Ready, observed generation, portability
     else Refused, a last working configuration exists
-      Note over E: unchanged, old rules stay live
+      Note over K: saved object unchanged, old rules stay live
       O->>K: status Accepted=False with field and reason
     else Refused, none exists
-      O->>K: create deny-all SecurityPolicy
+      O->>K: save an entry that denies the route
       O->>K: status Accepted=False with field and reason
     end
   end
 ```
 
-The order of the snapshot push and the `SecurityPolicy` write is *proposed*: pushing first means the server knows the policy before Envoy first asks. PLAN.md does not give an order (**G17**).
+How the operator learns that every replica has loaded a version, before it says `Ready`, is not designed (**G19**).
 
 ```mermaid
 flowchart TD
   CH["Change to AuthPolicy, provider or engine"] --> SEL{"Namespace allowed?"}
-  SEL -- "no" --> DENY["Deny at once, Ready=False (D8)"]
-  SEL -- "yes" --> CAP{"All fields Supported<br/>or Emulated?"}
-  CAP -- "yes" --> LIVE["New snapshot goes live"]
-  CAP -- "no" --> LKG{"Last working<br/>configuration?"}
+  SEL -- "no" --> DENY["Denied at once, Ready=False"]
+  SEL -- "yes" --> CAP{"All fields valid and<br/>Supported or Emulated?"}
+  CAP -- "yes" --> LIVE["New version saved and loaded"]
+  CAP -- "no" --> LKG{"Last working<br/>version saved?"}
   LKG -- "yes" --> KEEP["Keep it live, Accepted=False"]
-  LKG -- "no" --> DENY2["Deny-all route, Accepted=False"]
+  LKG -- "no" --> DENY2["Route denied, Accepted=False"]
 ```
 
-A provider or engine change fans out to every `AuthPolicy` that uses it (the `FieldIndexer`). An invalid provider or engine update leaves its last working configuration in the `Registry`.
+A provider or engine change fans out to every `AuthPolicy` that uses it (the `FieldIndexer`). An invalid provider or engine update leaves its last working version saved.
 
 ### What the statuses mean (*proposed*)
 
 - `Accepted`: the newest spec is valid.
-- `Ready`: traffic is protected as the status says, for the generation named in it. It is `False` when the newest spec is refused, or when Envoy Gateway reports the operator's `SecurityPolicy` missing, not accepted, `Conflicted` or `Overridden`. A rule-level policy overrides the operator's while it still reads `Accepted=True` [run].
+- `Ready`: traffic is protected as the status says, for the generation named in it. It is `False` when the newest spec is refused, when the Gateway's `SecurityPolicy` is missing or not accepted, or when another `SecurityPolicy` overrides it on this route. An overriding policy leaves the overridden one reading `Accepted=True` [run].
 
 | Event | Result |
 |---|---|
-| Namespace leaves the selector | Deny, always. Its entry leaves the configuration and its clients are disabled (**D8**) |
+| Namespace leaves the selector | Denied at once. Its clients are disabled |
 | New spec refused, an earlier one worked | The earlier one stays, and status says which generation is served. Alert after 15 minutes |
 | New spec refused, none worked before | Deny |
 | Provider or engine deleted while in use | A finalizer blocks the deletion |
-| `AuthPolicy` deleted | Deny, by the Gateway deny-all; without it the route opens (**D2**) |
+| `AuthPolicy` deleted | Denied, because the route has no policy |
 
-The last working configuration is held only in the data plane's memory. A restart or a scale-up loses it, and replicas can then disagree (**G20**, **D1**). A server reports ready only when it has loaded a complete configuration, and has a disruption budget, so a rollout while the operator is down stalls instead of denying everything (*proposed*).
+The last working version is in the saved objects, so a restart, a scale-up or an operator outage keeps it. A server reports ready only when it has loaded every object, and has a disruption budget.
 
 ---
 
@@ -370,7 +371,7 @@ The relation rule decides nothing useful until tuples exist, and PLAN.md leaves 
 
 | Work | Who | Note |
 |---|---|---|
-| Engine address, store ID, model and a write credential | Platform team hands them out (**D4**) | PLAN.md names no route for this |
+| Engine address, the team's own store ID, model and write credential | Platform team hands them out | PLAN.md names no route for this |
 | Backfill one tuple per existing object | Application team | Before `audit` |
 | Write on create, share and delete, and repair a write that fails after the database commit | Application team, in code | Through the engine's SDK |
 | Subject in a tuple | `user:<provider>\|<subject>`, one published form with its escaping (*proposed*, **G12**) | Two providers with the same `sub` must not match |
@@ -385,17 +386,17 @@ stateDiagram-v2
   Roles: Roles and scopes only
   Audit: Relation rule in audit
   Enforce: Relation rule in enforce
-  Final: GET and DELETE role rules removed
+  Final: Replaced role rules removed
 
   [*] --> Roles
   Roles --> Audit: add relation rule
-  Audit --> Enforce: set enforcementMode enforce
-  Enforce --> Final: remove GET and DELETE role rules
+  Audit --> Enforce: set the rule's mode to enforce
+  Enforce --> Final: remove the role rules it replaces
   Enforce --> Audit: set back to audit
   Final --> Enforce: add the role rules back
 ```
 
-The two backward arrows are ordinary edits; PLAN.md does not describe a rollback. From the final state, setting `audit` is refused if no role or scope rule is left (**G21**).
+The two backward arrows are ordinary edits; PLAN.md does not describe a rollback. A rule cannot go back to `audit` unless another rule covers its methods and path, so from the final state the role rules are added back first.
 
 Which decision sets the response:
 
@@ -403,7 +404,7 @@ Which decision sets the response:
 |---|---|---|---|---|
 | Role rule and relation rule | Role | Role (relation logged) | **Both must allow** | Relation (role rule is gone) |
 | Role rule only, such as a list or a write | Role | Role | Role | Role |
-| Relation rule only (`GET`, `DELETE /v1/{type}/{id}`) | — | Denied, no role rule covers it | Relation | Relation |
+| Relation rule only | — | Refused: an `audit` rule needs another covering rule | Relation | Relation |
 | Neither | `403` | `403` | `403` | `403` |
 
 ```mermaid
@@ -411,7 +412,7 @@ flowchart TD
   R["Verified request"] --> RC{"Role or scope rule<br/>covers it?"}
   RC -- "yes" --> RD{"Role rule allows?"}
   RD -- "no" --> F["403"]
-  RD -- "yes" --> REL{"Relation rule covers it,<br/>mode enforce?"}
+  RD -- "yes, every one" --> REL{"Relation rule covers it,<br/>mode enforce?"}
   RC -- "no" --> ONLY{"Relation rule covers it,<br/>mode enforce?"}
   ONLY -- "no" --> F
   ONLY -- "yes" --> CHK{"Engine check"}
@@ -431,8 +432,8 @@ What the application team and the application see:
 | Step | Team edits | Application sees |
 |---|---|---|
 | Audit | Writes and backfills tuples, adds the `relation` rule | No change in any response |
-| Enforce | One field | New `403` where the relation is missing; `503` on engine errors |
-| Final | Checks `would-allow`, then removes the `GET` and `DELETE` role and scope rules | Users with the relation but not the role now get `200` |
+| Enforce | One field on the rule | New `403` where the relation is missing; `503` on engine errors |
+| Final | Checks `would-allow`, then removes the role and scope rules the relation rule replaces | Users with the relation but not the role now get `200` |
 
 The route, the application and its three headers do not change. The headers never carry the relation result.
 
@@ -469,7 +470,7 @@ sequenceDiagram
 ```mermaid
 flowchart LR
   AA["AuthApplication"] --> S["Secret in app namespace<br/>client-id, client-secret, issuer-url"]
-  S --> SP["SecurityPolicy oidc<br/>clientIDRef, clientSecret"]
+  S --> SP["Route SecurityPolicy<br/>oidc and extAuth"]
   SP --> GW["Envoy proxy oauth2 filter,<br/>placed before ext_authz"]
   GW -- "forwardAccessToken" --> E["ext_authz verifies the token"]
   E --> APP["Application gets X-Auth headers only by contract"]
@@ -479,6 +480,7 @@ flowchart LR
 - `passThroughAuthHeader` is not used: Envoy Gateway rejects it without a `jwt` block in the same `SecurityPolicy`, and then serves the route with no check at all [run]. API callers get their own hostname and `HTTPRoute`, with an `AuthPolicy` without login (*proposed*). The `AuthPolicy` names its `AuthApplication` to ask for login (*proposed*, **G6**).
 - The operator writes the authorization and token endpoints explicitly. Before Envoy Gateway 1.10 one failed discovery call could turn every login route into `500` [read].
 - A Keycloak client is not in its own access token's audience without an audience mapper [read].
+- The login route's `SecurityPolicy` replaces the Gateway's for that route, so it repeats `extAuth`. An error there removes the check from that route: the operator must test the repeated block.
 - The operator only creates Secrets, and updates one only when its owner UID matches. It records the provider it used in status and cleans up there. Production sets `clientID` explicitly.
 - `oidc.provider.issuer` is a field of the `SecurityPolicy`. The operator copies the issuer into it; the `issuer-url` Secret key is for the application.
 - **Delete:** the finalizer deletes a marked client, then the object goes. With the provider unreachable, it waits and the status says why. `Retain` keeps the client.
@@ -496,11 +498,11 @@ PLAN.md names owners but defines no RBAC. The table is the intent that its owner
 | `ClusterAuthProvider`, `ClusterAuthzEngine` | write | — | status | — |
 | `AuthProvider`, `AuthzEngine` | write, and allows namespaces to use them | write, own namespace, only where allowed (*proposed*, off by default) | status | — |
 | `AuthPolicy`, `AuthApplication` | write | write, own namespace | status, finalizer | — |
-| `SecurityPolicy` | — | **must not** on a protected route (**G22**) | write | — |
-| `Gateway`, `ClientTrafficPolicy`, `EnvoyProxy` | write | **must not** | — | — |
+| `SecurityPolicy` | write, on the Gateway | **must not** (admission rule) | write, on login routes | — |
+| `Gateway`, `ClientTrafficPolicy`, `EnvoyProxy`, `ReferenceGrant` | write | **must not** | — | — |
 | `HTTPRoute`, `Deployment` | — | write | read | — |
 | Clients at the identity provider | — | — | write, marked ones | other clients |
-| OpenFGA store, model, base tuples | — | — | read | write |
+| OpenFGA store per team, model, base tuples | — | — | read | write |
 | Relation tuples at run time | — | application SDK | — | — |
 
 | Secret | Lives in | Written by | Read by |
@@ -513,7 +515,7 @@ PLAN.md names owners but defines no RBAC. The table is the intent that its owner
 | Application client Secret | Application namespace | Operator | Application, Envoy Gateway (for login) |
 | Caller tokens | Memory of Envoy and the server; Keystone cache 30 to 60 s, keyed by provider UID and token | Caller | Server |
 
-The runtime namespace is *proposed*: the server can read only the named Secrets there, and nothing in `auth-system`. Configuration carries a Secret's name, never its value, so rotation needs no operator. This corrects PLAN.md's "They carry no secrets" (**G9**, **D8**).
+The runtime namespace is *proposed*: the server can read only the named Secrets there, and nothing in `auth-system`. Configuration carries a Secret's name, never its value, so rotation needs no operator. PLAN.md Iteration 6 says the same.
 
 A `secretRef` on a namespaced `AuthProvider` or `AuthzEngine` has no namespace field and, in v1alpha1, may hold no data-plane credential at all. Without that rule a team could point its own provider at a platform Secret and have the server send it to the team's address.
 
@@ -545,7 +547,7 @@ The operator needs to create and update Secrets in every application namespace, 
 
 The app `docs` in namespace `team-docs`, production-like: Keycloak, OpenFGA, relation rule in `enforce`, browser login. The API group `auth.example.dev`, every field marked *proposed* and the port numbers are placeholders. The `AuthPolicy` and `AuthApplication` shapes are a sketch, not the schema.
 
-Assumed already in place: Envoy Gateway with a `GatewayClass` named `eg`, the `public-tls` and `keycloak-admin` Secrets, the operator and its `ext-authz` Service in `auth-system`, the Keycloak realm with an audience mapper that puts `docs-api` into the client's access token, and the OpenFGA store and model from Terraform. On an existing Gateway, add these fields to the objects already there: a second `ClientTrafficPolicy` on one Gateway is `Conflicted`, and one on a single listener silently replaces the header removal [run].
+Assumed already in place: Envoy Gateway with a `GatewayClass` named `eg`, the `public-tls` and `keycloak-admin` Secrets, the operator and its `ext-authz` Service in `auth-system`, the Keycloak realm with an audience mapper that puts `docs-api` into the client's access token, and the OpenFGA store and model from Terraform. The example uses `audience: docs-api`. On an existing Gateway, add these fields to the objects already there: a second `ClientTrafficPolicy` on one Gateway is `Conflicted`, and one on a single listener silently replaces the header removal [run].
 
 ### Written by the platform team
 
@@ -588,10 +590,30 @@ spec:
 ---
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: SecurityPolicy
-metadata: {name: deny-by-default, namespace: gateway}   # D2
+metadata: {name: ext-authz, namespace: gateway}
 spec:
   targetRefs: [{group: gateway.networking.k8s.io, kind: Gateway, name: public}]
-  authorization: {defaultAction: Deny}
+  extAuth:                                              # ◇
+    failOpen: false
+    grpc:
+      backendRefs: [{name: ext-authz, namespace: auth-system, port: 9001}]
+    timeout: 1s
+    statusOnError: 503
+    includeRouteMetadata: true                          # the server keys on this
+---
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata: {name: gateway-ext-authz, namespace: auth-system}
+spec:
+  from: [{group: gateway.envoyproxy.io, kind: SecurityPolicy, namespace: gateway}]
+  to: [{group: "", kind: Service, name: ext-authz}]
+---
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant                                    # for login routes
+metadata: {name: team-docs-login, namespace: auth-system}
+spec:
+  from: [{group: gateway.envoyproxy.io, kind: SecurityPolicy, namespace: team-docs}]
+  to: [{group: "", kind: Service, name: ext-authz}]
 ---
 apiVersion: auth.example.dev/v1alpha1
 kind: ClusterAuthProvider
@@ -599,7 +621,6 @@ metadata: {name: default}
 spec:
   type: oidc
   issuer: https://id.example.com/realms/main
-  audience: docs-api
   claimMapping: {subject: sub, roles: realm_roles, scopes: scope}   # proposed
   credentialsSecretRef: {namespace: auth-system, name: keycloak-admin}
   namespaceSelector: {matchLabels: {auth: enabled}}                 # holder: G5
@@ -613,8 +634,10 @@ metadata: {name: default}
 spec:
   type: openfga
   endpoint: openfga.openfga.svc:8081        # proposed
-  storeID: 01EXAMPLESTORE0000000000000
-  authorizationModelID: 01EXAMPLEMODEL0000000000000
+  stores:                                   # proposed; one per team
+    - namespace: team-docs
+      storeID: 01EXAMPLESTORE0000000000000
+      authorizationModelID: 01EXAMPLEMODEL0000000000000
 ```
 
 **Warning: any namespace could otherwise capture a hostname.** With one shared listener and `from: All`, another team's `HTTPRoute` for the same hostname with a more specific path received the victim's users' tokens [run]. One listener per tenant hostname is the proposed fix, and **it is not proven**: the lab's standalone mode refused the legitimate route as well. Test it on a `kind` cluster before relying on it. It makes the platform add a listener per hostname, and beyond 64 listeners an admission rule on hostnames is needed [read].
@@ -669,13 +692,22 @@ spec:
   targetRef: {group: gateway.networking.k8s.io, kind: HTTPRoute, name: docs}   # proposed, G1
   providerRef: {kind: ClusterAuthProvider, name: default}                      # proposed, G3
   engineRef: {kind: ClusterAuthzEngine, name: default}                         # proposed, G3
-  enforcementMode: enforce
+  audience: docs-api
+  authApplicationRef: {name: docs}                                             # proposed, G6
   rules:                                                                       # proposed shape
+    - {methods: [GET], path: "/", access: authenticated}
+    - {methods: [GET], path: "/assets/**", access: public}
     - {methods: [GET], path: /v1/document, anyOf: [{role: reader}, {role: editor}]}
     - {methods: [POST], path: /v1/document, allOf: [{role: editor}, {scope: "docs:write"}]}
-    - methods: [GET, DELETE]
-      path: /v1/document/{id}
-      relation: {objectType: document, relation: owner}
+    - methods: [GET]
+      path: "/v1/document/{id}"
+      relation: {objectType: document, id: id, relation: viewer, mode: enforce}
+    - methods: [PATCH]
+      path: "/v1/document/{id}"
+      relation: {objectType: document, id: id, relation: editor, mode: enforce}
+    - methods: [DELETE]
+      path: "/v1/document/{id}"
+      relation: {objectType: document, id: id, relation: owner, mode: enforce}
 ---
 apiVersion: auth.example.dev/v1alpha1
 kind: AuthApplication
@@ -693,7 +725,7 @@ spec:
   deletionPolicy: Delete
 ```
 
-This policy is in the final state for `GET` and `DELETE /v1/document/{id}`: no role rule covers them, so the relation alone decides.
+This policy is in the final state for `GET`, `PATCH` and `DELETE /v1/document/{id}`: no role rule covers them, so the relation alone decides.
 
 ### Written by the operator (never applied by hand)
 
@@ -704,15 +736,15 @@ metadata:
   name: docs
   namespace: team-docs
   ownerReferences: [{apiVersion: auth.example.dev/v1alpha1, kind: AuthPolicy, name: docs, uid: "<uid>", controller: true}]
-spec:
+spec:                                   # only because this route has login
   targetRefs: [{group: gateway.networking.k8s.io, kind: HTTPRoute, name: docs}]
-  extAuth:                                              # ◇
+  extAuth:                              # repeats the Gateway's settings
     failOpen: false
     grpc:
       backendRefs: [{name: ext-authz, namespace: auth-system, port: 9001}]
     timeout: 1s
     statusOnError: 503
-    includeRouteMetadata: true                          # the server keys on this
+    includeRouteMetadata: true
   oidc:                                                 # link to AuthApplication: G6
     provider:
       issuer: https://id.example.com/realms/main
@@ -723,13 +755,6 @@ spec:
     redirectURL: https://docs.example.com/oauth2/callback
     forwardAccessToken: true
 ---
-apiVersion: gateway.networking.k8s.io/v1beta1
-kind: ReferenceGrant                                    # writer: G7
-metadata: {name: team-docs, namespace: auth-system}
-spec:
-  from: [{group: gateway.envoyproxy.io, kind: SecurityPolicy, namespace: team-docs}]
-  to: [{group: "", kind: Service, name: ext-authz}]
----
 apiVersion: v1
 kind: Secret
 metadata: {name: docs-oidc, namespace: team-docs}
@@ -739,13 +764,7 @@ stringData:
   issuer-url: https://id.example.com/realms/main
 ```
 
-The deny-all form, used for a refused new policy or a namespace that is not allowed:
-
-```yaml
-spec:
-  targetRefs: [{group: gateway.networking.k8s.io, kind: HTTPRoute, name: docs}]
-  authorization: {defaultAction: Deny}
-```
+With `oidc` on the route, a browser without a session is redirected even on a `public` rule, because `oauth2` runs first. Public pages of a site with login need their own `HTTPRoute` without it [guess].
 
 ---
 
@@ -753,11 +772,11 @@ spec:
 
 PLAN.md runs the spike before Iteration 1. It passes only if one `AuthConfig` can authenticate a JWT, inject the three headers, call OpenFGA with contextual tuples built from roles, and validate a Keystone token. The project owners then decide.
 
-**Waits on the spike:** the `ext_authz` server, the `Registry` and snapshot push, the provider and engine adapters, the `extAuth` part of the `SecurityPolicy`, and how a request finds its policy.
+**Waits on the spike:** the `ext_authz` server, the saved configuration and `Registry`, the provider and engine adapters, the `extAuth` settings, and how a request finds its policy.
 
-**Extra pass conditions the platform review asks for:** the data plane restarts correctly with the operator stopped; an engine error gives `503`; and a bad edit leaves the last good rules serving after a restart. PLAN.md places the spike before Iteration 1, and no work item for it exists yet.
+**Extra pass conditions the platform review asks for:** the data plane restarts correctly with the operator stopped; an engine error gives `503`; and a bad edit leaves the last good rules serving after a restart. The work item for it is "Test Authorino as the data plane before Iteration 1".
 
-**Which decisions in section 15 the spike could make unnecessary.** Only **D1**, in part: Authorino reads its objects from Kubernetes itself, and an edit the operator refuses leaves the last good `AuthConfig` in place [read, not run]. An `AuthConfig` that Authorino itself rejects keeps its old version only in memory [read]. For **D6**, Authorino already requires every authorization rule to pass [read], so it leans to one answer. **D2** to **D5** and **D7** remain either way.
+**Which decisions the spike could change.** Reading saved configuration from Kubernetes is what Authorino does with its own `AuthConfig` objects, and an edit the operator refuses leaves the last good one in place [read, not run]. An `AuthConfig` that Authorino itself rejects keeps its old version only in memory [read]. Authorino also requires every authorization rule to pass [read], as decided here. The other decisions stand either way.
 
 **Cost to run.** Plain Envoy Gateway is cheapest for applications that only check roles and scopes on JWTs. PLAN.md rejects it because array claims cannot become headers; Envoy 1.40 now copies them, as base64-encoded JSON, which is still not the comma-joined header [read, not run]. The platform review judges that Authorino costs less to run than an own server [guess].
 
@@ -766,7 +785,8 @@ PLAN.md runs the spike before Iteration 1. It passes only if one `AuthConfig` ca
 ```mermaid
 flowchart LR
   subgraph own["Own server, as planned"]
-    O1["operator"] -- "snapshot" --> S1["ext_authz Registry"]
+    O1["operator"] -- "saves" --> C1["Saved configuration"]
+    C1 -- "watched by" --> S1["ext_authz Registry"]
   end
   subgraph alt["If Authorino is the data plane"]
     O2["operator"] -- "writes" --> AC["AuthConfig objects"]
@@ -778,11 +798,11 @@ flowchart LR
 
 | Concern | Own server | Authorino | Open question for the spike |
 |---|---|---|---|
-| What the operator writes | Snapshot in memory | One `AuthConfig` per `AuthPolicy`, stored in Kubernetes | Who may read and edit it |
-| Finding the policy | Policy key (**G2**) | Request host against `spec.hosts`, or a `host` context extension; a host already taken is rejected | Two routes on one host need the context extension |
+| What the operator writes | Saved configuration objects | One `AuthConfig` per `AuthPolicy` | Who may read and edit it |
+| Finding the policy | Envoy's route metadata | Request host against `spec.hosts`, or a `host` context extension; a host already taken is rejected | Can a route-level key replace the host, with one Gateway-wide check? |
 | Callout credentials | Stay in platform namespaces | `sharedSecretRef` has no namespace field, so the Secret sits beside the `AuthConfig` | Would application teams be able to read Keystone or engine credentials? |
-| Last working configuration | `Registry` keeps it | Authorino's own index | What stays live after an invalid `AuthConfig` |
-| Restart without the operator | Denies until a snapshot arrives | Reads `AuthConfig` objects itself | Changes PLAN.md's restart risk |
+| Last working configuration | Saved objects | Authorino's own index | What stays live after an invalid `AuthConfig` |
+| Restart without the operator | Loads saved objects | Reads `AuthConfig` objects itself | — |
 | Coverage rule, 100-tuple limit, comma rejection, path rejection, second header strip, counters | Go code | OPA and pattern rules | Each must be shown, not only the four spike items |
 | Portability capabilities | Declared by the adapters | Declared by the operator about Authorino | — |
 | `403`/`503` mapping | Go code | Authorino's denial settings | Can an engine error give `503` |
@@ -791,35 +811,35 @@ flowchart LR
 
 ## 11. Gaps and contradictions
 
-The last column says what the review round proposes. "Proposed" is not a decision. "Blocks" is the first iteration that cannot be built without an answer.
+The last column says where each stands: "decided" is in PLAN.md, "proposed" is not. The findings describe PLAN.md as it stood before the decisions. "Blocks" is the first iteration that cannot be built without an answer.
 
 ### Missing definitions
 
 | # | Gap | Blocks | Where it stands |
 |---|---|---|---|
 | **G1** | `AuthPolicy` has no stated way to name its route. Two policies on one route, or one on part of a route, are not covered. | 1 | `targetRef` *proposed* |
-| **G2** | Nothing says how the server knows which policy a check belongs to. Options: a `contextExtensions` value in the `SecurityPolicy`, or matching host and path in the server. | 1 | Answered: route metadata, section 4 |
+| **G2** | Nothing says how the server knows which policy a check belongs to. Options: a `contextExtensions` value in the `SecurityPolicy`, or matching host and path in the server. | 1 | Decided: route metadata |
 | **G3** | How a policy chooses a provider and engine is not stated. "1 per cluster" (section 4) does not sit well with "canary or versioned `ClusterAuthProvider` names" (section 6): choosing between two by name puts the name in the manifest that should not change between environments. | 1 | Proposed: an omitted reference means the one marked default |
 | **G5** | `namespaceSelector` and `policy.*` have no stated resource. | 1, 6 | Open, on the cluster provider in the example |
 | **G10** | The shape of static principals and static tuples is not given. | 1, 3 | Open; test tokens in section 14 |
 | **G11** | Nothing tells the operator which admin API an `oidc` provider has. | 6 | Open, Iteration 6 |
-| **G12** | The subject's form in a check (such as `user:<sub>`), how roles and groups become contextual tuples, and Permify's identifiers are not given. | 3, 5 | Proposed form in section 6; **D4** |
-| **G18** | Status codes are not stated for a rejected path, an unreachable JWKS and a server without a snapshot. | 1, 2 | Proposed codes in section 4 |
-| **G19** | How snapshots travel from operator to server, how each replica gets them, and how the server authenticates the sender are not given. | 1 | **D1**. With a push: mutual TLS pinned to the operator, its own port, and refusal of an older version; the check port open to the gateway only |
+| **G12** | The subject's form in a check (such as `user:<sub>`), how roles and groups become contextual tuples, and Permify's identifiers are not given. | 3, 5 | Subject form proposed in section 6 |
+| **G18** | Status codes are not stated for a rejected path, an unreachable JWKS and a server without configuration. | 1, 2 | Proposed codes in section 4 |
+| **G19** | How configuration travels from operator to server, how each replica gets them, and how the server authenticates the sender are not given. | 1 | Decided: the server reads saved objects. Still open: how replicas report the version they loaded, and read access |
 
 ### Behaviour that is missing or contradicts
 
 | # | Finding | Blocks | Where it stands |
 |---|---|---|---|
-| **G13** | Section 5 rule 1 keeps the last working configuration for a refused policy. Iteration 1 says an unauthorized namespace is *always* refused with a deny-all route. If a namespace leaves the selector, both cannot hold. The two also use different conditions, `Accepted` and `Ready`. | 1 | **D8** |
-| **G20** | The last working configuration lives in memory. After restarts, neither half can rebuild it for a resource that is now invalid, and the operator may not know to write the deny-all route. | 1 | **D1** |
-| **G17** | `status` does not reflect whether Envoy Gateway accepted the `SecurityPolicy`, and the order of snapshot and `SecurityPolicy` is not given. Until the operator writes it, a new route with an `AuthPolicy` is open. Deleting an `AuthPolicy` also opens the route. | 1 | Proposed `Ready` rule in section 5; **D2** for the open window |
-| **G7** | A `SecurityPolicy` in an application namespace that names the server's `Service` needs a `ReferenceGrant`. Nothing writes it. | 1 | Proposed: the operator writes it; **D2** would need one only |
+| **G13** | Section 5 rule 1 keeps the last working configuration for a refused policy. Iteration 1 says an unauthorized namespace is *always* refused with a deny-all route. If a namespace leaves the selector, both cannot hold. The two also use different conditions, `Accepted` and `Ready`. | 1 | Decided: a lost namespace is denied at once |
+| **G20** | The last working configuration lives in memory. After restarts, neither half can rebuild it for a resource that is now invalid, and the operator may not know to write the deny-all route. | 1 | Decided: saved objects |
+| **G17** | `status` does not reflect whether Envoy Gateway accepted the `SecurityPolicy`, and the order of configuration and `SecurityPolicy` is not given. Until the operator writes it, a new route with an `AuthPolicy` is open. Deleting an `AuthPolicy` also opens the route. | 1 | Decided: one Gateway check, so a route without a policy is denied. `Ready` rule proposed |
+| **G7** | A `SecurityPolicy` in an application namespace that names the server's `Service` needs a `ReferenceGrant`. Nothing writes it. | 1 | Decided: the platform writes it |
 | **G16** | Early header removal is a Gateway object the operator does not write or check. A Gateway without it still looks `Accepted`. The server's own strip changes the forwarded request only if its answer overwrites or removes each header; PLAN.md does not say which. | 1 | Proposed: the server sets or removes each header on every allow, never both; the operator reports a Gateway without the policy |
 | **G8** | "Enforce a `NetworkPolicy` or mTLS" names no writer and no check. | 1 | Proposed: a platform object, not enough alone |
-| **G9** | Iteration 6 says verification settings carry no secrets and admin credentials never leave the control plane. But the data plane needs the Keystone service credential, and likely engine and webhook credentials, at run time. Where they live and how the server gets them is not stated. | 2, 3 | Proposed layout in section 8; **D8** |
-| **G21** | Audit is refused without a role or scope rule, so a `GET`/`DELETE`-only app cannot return to `audit` after the final step. Also, a route with a relation rule but no `GET` role rule denies `GET` during audit. | 4 | **D5**, **D7** |
-| **G24** | `enforcementMode` is one field per policy. A second `relation` rule added to an enforced policy is enforced at once, with no audit. Its default is not stated. | 4 | **D5** |
+| **G9** | Iteration 6 says verification settings carry no secrets and admin credentials never leave the control plane. But the data plane needs the Keystone service credential, and likely engine and webhook credentials, at run time. Where they live and how the server gets them is not stated. | 2, 3 | Decided: runtime Secrets read only by the data plane; layout proposed in section 8 |
+| **G21** | Audit is refused without a role or scope rule, so a `GET`/`DELETE`-only app cannot return to `audit` after the final step. Also, a route with a relation rule but no `GET` role rule denies `GET` during audit. | 4 | Decided: mode per rule, every covering rule, no bypass |
+| **G24** | `enforcementMode` is one field per policy. A second `relation` rule added to an enforced policy is enforced at once, with no audit. Its default is not stated. | 4 | Decided: mode per rule, default `audit` |
 | **G6** | Nothing links an `AuthApplication` to a route, so the operator cannot tell which `SecurityPolicy` gets `oidc`. Public clients cannot use Envoy Gateway's `oidc`, which requires a client secret. With `oidc` on a route, how API callers that send their own bearer token get past the login redirect is not stated (Envoy Gateway has `passThroughAuthHeader` and `denyRedirect` settings). | 6 | Proposed in section 7 |
 | **G14** | Capability names are said to be `AuthPolicy` fields, yet `AuthApplication` fields also need capabilities. A provider with no client registration has no stated outcome. | 6 | Open, Iteration 6 |
 
@@ -829,26 +849,26 @@ The last column says what the review round proposes. "Proposed" is not a decisio
 |---|---|---|---|
 | **G4** | An application team's `AuthProvider` can name its own issuer or webhook, so the team decides which tokens its route accepts, and makes the data plane call an address it chose. An `AuthzEngine` override can point at an engine that allows everything. PLAN.md gives no guard. | 1, 3 | Proposed: overrides off by default, section 8 and 12 |
 | **G15** | The ownership marker is not said to identify *which* resource owns a client. With `spec.clientID`, or an edited published Secret, one namespace could take over a client the operator made for another. | 6 | Proposed marker in section 3 |
-| **G22** | A route-level `SecurityPolicy` overrides a Gateway-level one, a rule-level one overrides a route-level one, and between two on one target the older wins. Anyone who can write `SecurityPolicy` in the app namespace can remove protection. Whoever can label a namespace can pass `namespaceSelector`. No RBAC or admission rule is stated. | 1 | Proposed admission rule and Gateway deny-all; **D2** |
+| **G22** | A route-level `SecurityPolicy` overrides a Gateway-level one, a rule-level one overrides a route-level one, and between two on one target the older wins. Anyone who can write `SecurityPolicy` in the app namespace can remove protection. Whoever can label a namespace can pass `namespaceSelector`. No RBAC or admission rule is stated. | 1 | Decided: Gateway check and admission rule |
 | **G23** | The operator writes Secrets across application namespaces. Whether it may overwrite an existing Secret of the same name is not stated. | 6 | Proposed: create only, update by owner UID |
 
 ---
 
 ## 12. Keeping tenants apart
 
-One proxy, one server process and one relation store serve every team. Everything in this table is *proposed*.
+One proxy and one server process serve every team; each team has its own relation store. Rules here that PLAN.md does not state are *proposed*.
 
 | Risk | Rule |
 |---|---|
 | Another team's route takes your hostname | A listener per tenant hostname (not proven, section 9) and an admission rule on hostnames |
-| Someone adds a policy over yours, or a second route that forges `X-Auth-` headers [run] | Gateway deny-all **and** the admission rule of section 2. Neither is enough alone: a rule-level policy beats the Gateway deny |
+| Someone adds a policy over the Gateway's, or a route that forges `X-Auth-` headers [run] | The admission rule of section 2. A route without an `AuthPolicy` is denied |
 | A team's own provider decides who gets into its route, or reaches platform Secrets | Overrides off by default; local Secret references only; every cache key starts with the provider UID; `namespaceSelector` applies to overrides too |
 | A team gives itself another app's scope | `allowedScopes` and `allowedTypes` per namespace |
-| A token for one app works at another | **D3** |
+| A token for one app works at another | An audience per application, and `Authorization` removed by default. Not for providers without an audience, such as Keystone |
 | A role in any Keystone project counts everywhere | Allowed project or domain IDs on the provider |
-| One team writes tuples for another's objects | **D4** |
+| One team writes tuples for another's objects | A store per team and no shared write key |
 | A namespace is cut off but keeps working | Deny at once, disable its clients, and remove it from the Gateway's `allowedRoutes`. Select on `kubernetes.io/metadata.name`, because anyone who can label can undo a custom label |
-| An overlapping rule lets a weaker role in | Exact segments and path templates; the object type comes from the policy, never the URL; **D6** |
+| An overlapping rule lets a weaker role in | Exact segments and path templates; the object type comes from the policy, never the URL; every covering rule must allow |
 | A bypass leaves no trail | Decision records (section 4), `Ready=False` and an alert on `Overridden` or `Conflicted` |
 
 Envoy's path defaults already normalise `..` and redirect `%2f` before the server sees them [run], so the server's own rejection must be tested directly. Keep them, keep `failOpen: false`, and do not relax `withUnderscoresAction`.
@@ -868,75 +888,64 @@ Envoy's path defaults already normalise `..` and redirect `%2f` before the serve
 | Old configuration served for 15 minutes | Ticket to the team |
 | Days until a runtime credential expires | Ticket |
 
-- **Engine outage.** Enforced routes answer `503`, and the status names the engine. There is no bypass (**D7**).
+- **Engine outage.** Enforced routes answer `503`, and the status names the engine. There is no bypass.
 - **Versions.** Support starts at Envoy Gateway 1.10. `statusOnError` and route metadata exist from 1.8, but 1.8 is out of support and the login discovery fix is complete only in 1.10 [read]. Live tests run on the oldest and newest supported version. Add a rule for CRD version changes, and require the server to accept configuration from the previous operator version.
 - **Restarts.** A live test restarts the servers with the operator stopped. PLAN.md has none.
-- **Per-policy `extAuth` cost.** Each new `SecurityPolicy` with `extAuth` changes the shared listener, and an open stream closed when the drain time ended [run] (**D2**).
+- **Listener changes.** One Gateway-level `extAuth` means a new team does not change the shared listener. A new login route still does, and an open stream closed when the drain time ended [run].
 - **Swapping a provider.** `type` and `issuer` are immutable: a swap is a new object. Old and new tokens are not accepted together, so the swap is still all at once. Accepting both for one token lifetime is not designed.
-- **Backup.** The CRDs in Git with `clientID` set, the staging Secrets, and the engine's store.
+- **Backup.** The CRDs in Git with `clientID` set, the staging Secrets, and the engines' stores. Saved configuration is rebuilt by the operator, but a last working version that no CRD holds any more is lost with it.
 
 ---
 
 ## 14. Using it as an application developer
 
 - **Who creates a role.** The platform or identity team creates it at the provider and maps its claim. Status lists the role names a policy uses, and they are not checked at the provider.
-- **Matching.** Paths match whole segments. A trailing slash is a different path. What two covering role rules mean is **D6**.
+- **Matching.** Paths match whole segments, `{name}` one segment and a trailing `**` the rest. A trailing slash is a different path. Every rule that covers a request must allow it; write "either" inside one rule with `anyOf`.
 - **CI.** A refused change must fail the pipeline: wait with `kubectl wait --for=condition=Ready` and compare the observed generation. Argo CD skips a kind with no health check, so add one [read].
-- **Local work.** The `static` provider ships fixed, named test tokens (*proposed*). A command that takes a policy, a caller and a request and prints the decision is a new deliverable (**D8**).
+- **Local work.** The `static` provider ships fixed, named test tokens (*proposed*). A local command takes a policy, a caller and a request and prints the decision and reason (PLAN.md, Iteration 1).
 - **CORS.** Use the `HTTPRoute` CORS filter, which runs before `ext_authz` [read]. A CORS `SecurityPolicy` of your own would replace your protection and is blocked.
 - **Switching provider.** Subjects change, so tuples and any stored owner ID stop matching; role names may differ; sessions end. Keystone callers send `X-Auth-Token` and have no browser login, so Staging does not rehearse Production's login.
-- **Leaving.** Set `deletionPolicy: Retain`, put other protection on the route, and only then delete the `AuthPolicy`. Without the Gateway deny-all, deleting it opens the route.
+- **Leaving.** Set `deletionPolicy: Retain`, and move the route to a Gateway without the check. Deleting the `AuthPolicy` alone leaves the route denied.
 
 ---
 
-## 15. Decisions for the project owners
+## 15. Decisions
 
-Each changes PLAN.md, or decides something it leaves open. None is taken. Line numbers are PLAN.md's.
+The project owners chose these after the reviews. PLAN.md carries them.
 
-| # | Choice | Recommendation | Cost of the recommendation |
-|---|---|---|---|
-| **D1** | Where servers get configuration: pushed by the operator (line 80), or read from Kubernetes objects the operator saves | Read saved objects. Fixes restarts, disagreeing replicas and the lost last good rules | The server needs read access to the API; a stored, versioned object to design; the API server matters at server start |
-| **D2** | One `extAuth` on the Gateway instead of one per `AuthPolicy` (lines 28, 45, 100) | One on the Gateway. Team changes stop touching the shared listener; one `ReferenceGrant`; the server denies unknown routes | Ends the 1:1 mapping; every unprotected route on that Gateway is denied; a mistake in one object hits every route; login routes still need their own `SecurityPolicy`, which must repeat `extAuth`; the admission rule is still needed. If refused: per route plus a required Gateway deny-all |
-| **D3** | Audience per application, and whether the app still receives `Authorization` (lines 207, 368) | Audience per application, and remove `Authorization` unless the policy asks to keep it | A new field and an audience mapper per app; apps that call another service with the user's token must opt in, and that token can then be replayed only where that audience is accepted |
-| **D4** | How relation stores are separated between teams (lines 232, 284) | A platform-held map from namespace to its own store, and no write key shared between teams | A store and model per team in Terraform. OpenFGA's per-store access control is experimental [read], so separate write keys mean a server or checking proxy per trust zone |
-| **D5** | Public and signed-in-only rules; relation rules for any method and path template; `audit` or `enforce` per relation rule (lines 163, 234, 258) | All three | More ways to open a route by mistake; a path-template parser to test; the boundary in section 6 of PLAN.md is redrawn. List filtering stays in the SDK |
-| **D6** | Two role rules cover one request: must every one allow, or any one | Every one. "Either" is written inside one rule with `anyOf` | Adding a second rule narrows access and can lock users out; status should warn about overlaps |
-| **D7** | A bypass for when the engine is down | None; write that down | An engine outage is an outage of every enforced route, and an app after its final step has no role rule to fall back on |
-| **D8** | Corrections to PLAN.md (below) | Make them | Small edits; (f) weakens the stated reason for the own server |
+| # | Decision | What it costs |
+|---|---|---|
+| **D1** | The server reads saved configuration from Kubernetes | Read access to the API; a stored object to design; the API server matters at server start |
+| **D2** | One auth check on the whole Gateway | One mistake there hits every route; a route without a policy is denied; login routes repeat `extAuth`; the admission rule is still needed |
+| **D3** | An audience per application; the application does not receive the token unless it asks | One setting per application at the identity provider; no protection on providers without an audience |
+| **D4** | A store per team and no shared write key | More to run, possibly a server or proxy per trust level |
+| **D5** | `public` and signed-in rules, relation rules for any method and path, `audit` or `enforce` per rule | More to test; more ways to open a route by mistake |
+| **D6** | Every rule that covers a request must allow it | Adding a rule can lock users out |
+| **D7** | No bypass when the engine is down | An engine outage is an outage of every enforced route |
+| **D8** | Corrections: a lost namespace is denied at once; webhook `401` is `401`; runtime secrets are named, not "none"; client ID from `status`; portability against every provider type; Envoy's array-claim copy; Keystone cache per provider; a local decision command | One reason for the own server now rests on header format alone |
 
-**D8, the corrections:**
-
-1. A namespace that leaves the selector is denied at once; "keep the last working configuration" covers only invalid or unsupported fields (lines 140, 193).
-2. A webhook `401` means `401`, not `503` (line 210).
-3. "Verification settings carry no secrets" is wrong: they name runtime Secrets that only the data plane reads (line 313).
-4. The client ID is not taken from a Secret the team can edit; use the one recorded in status (line 316).
-5. Portability is judged against every provider type, not only the configured ones, and a policy with a relation rule is never plain `Portable` (lines 142, 211).
-6. Section 9.2's reason for the own server now rests on the header format, since Envoy 1.40 copies array claims (lines 43, 385) [read].
-7. A cached Keystone decision is per provider, not per token alone (line 216).
-8. Add a local command that prints the decision for a policy, a caller and a request.
-
-One thing is recommended **unchanged**: a role name with a comma still denies the request, and 100 tuples stays a hard limit (lines 162, 164, 360). Dropping names the policy does not use would fix a user locked out by an unrelated group, but changes what `X-Auth-Roles` promises and can widen access in a model with exclusion.
+Unchanged: a role name with a comma denies the request, and 100 tuples stays a hard limit. Dropping names a policy does not use would change what `X-Auth-Roles` promises and can widen access in a model with exclusion.
 
 ---
 
 ## 16. Review findings
 
-### Where the reviewers disagree
+### Where the reviewers disagreed
 
-| Question | One side | Other side | Here |
+| Question | One side | Other side | Outcome |
 |---|---|---|---|
-| Two role rules cover one request | Developer: any allows, or adding an auditor rule locks readers out | Security: every rule must allow, or `/v1/*` for readers opens `/v1/admin` | **D6** |
-| CORS | Platform: give `AuthPolicy` a `cors` field | Developer: the `HTTPRoute` CORS filter is enough | Developer's, which needs no new field |
-| Unrelated group names | Developer: drop names the policy does not use | Security: keep refusing and counting | Unchanged, section 15 |
+| Two role rules cover one request | Developer: any allows, or adding an auditor rule locks readers out | Security: every rule must allow, or `/v1/*` for readers opens `/v1/admin` | Every rule (**D6**) |
+| CORS | Platform: give `AuthPolicy` a `cors` field | Developer: the `HTTPRoute` CORS filter is enough | The filter |
+| Unrelated group names | Developer: drop names the policy does not use | Security: keep refusing and counting | Unchanged |
 | Data plane | Platform: Authorino probably costs less to run | PLAN.md and security's fixes assume an own server | The spike |
-| Closing the open route | Platform: one Gateway-level `extAuth` | Security: Gateway deny-all with per-route policies and admission | **D2** |
+| Closing the open route | Platform: one Gateway-level `extAuth` | Security: Gateway deny-all with per-route policies and admission | Gateway-level `extAuth` (**D2**), with admission |
 
 ### Every finding
 
 | Finding | Voice | Outcome |
 |---|---|---|
 | No public or signed-in-only rule | Developer 1 | **D5** |
-| Relation rules cannot protect an edit | Developer 2 | **D5**; type now declared by the policy. The server sees the path before any rewrite [read] |
+| Relation rules cannot protect an edit | Developer 2 | Taken: **D5**; type declared by the policy. The server sees the path before any rewrite [read] |
 | Tuple writing is left out | Developer 3 | Taken: section 6 step 0, section 1 arrow |
 | Audit evidence invisible; last step unmeasured | Developer 4 | Taken: section 6. How teams read it is the platform's |
 | `401`, `403`, `503` do not tell what to do | Developer 5 | Taken: section 4; webhook `401` is **D8** |
@@ -945,8 +954,8 @@ One thing is recommended **unchanged**: a role name with a comma still denies th
 | No local or CI path | Developer 8 | Taken: sections 5 and 14; the command is **D8** |
 | Adding a role is guesswork | Developer 9 | Taken: section 14; overlap is **D6** |
 | Unrelated group locks a user out | Developer 10 | Declined, reason in section 15 |
-| Route open while status says `Accepted` | Platform 1 | Taken: `Ready` rule, admission rule, Gateway deny-all; **D2**. `cors` field declined, see above |
-| Last good against always deny | Platform 2 | Taken: section 5 table; **D1**, **D8**. Expressing deny inside the server follows **D2** |
+| Route open while status says `Accepted` | Platform 1 | Taken: **D2**, admission rule, `Ready` rule. `cors` field declined, see above |
+| Last good against always deny | Platform 2 | Taken: section 5, **D1**, **D8**; deny is expressed in the server |
 | Rollout with the operator down | Platform 3 | Taken: section 5; **D1** |
 | Dead server gives `403` after 10 s | Platform 4 | Taken: sections 4 and 9 |
 | Data-plane credentials | Platform 5 | Taken: section 8; **D8** |
@@ -959,9 +968,9 @@ One thing is recommended **unchanged**: a role name with a comma still denies th
 | Hostname capture | Security 2 | Taken in section 9; the fix is not proven |
 | A team grants itself any scope | Security 3 | Taken: sections 3 and 12 |
 | Token replay between apps | Security 4 | **D3**; expiry, algorithm and token type in section 3 |
-| `SecurityPolicy` rules alone leave routes open | Security 5 | Taken: sections 2 and 12; **D2** |
+| `SecurityPolicy` rules alone leave routes open | Security 5 | Taken: **D2** with the admission rule in place of a Gateway deny-all |
 | A Keystone role in any project counts | Security 6 | Taken: section 3 |
 | One relation store for all | Security 7 | **D4**; subject form in section 6 |
 | Cutting a namespace off | Security 8 | Taken: sections 5 and 12; **D8** |
 | Rule matching undefined | Security 9 | Taken in part: sections 4 and 14; **D6**. The strict character set applies to the ID only, so that other paths with spaces or non-ASCII names are not all refused |
-| No trail | Security 10 | Taken: sections 4 and 12. Hiding provider names in `status.portability` declined: PLAN.md line 211 requires them |
+| No trail | Security 10 | Taken: sections 4 and 12. Hiding provider names in `status.portability` declined: PLAN.md requires them (section 7, Iteration 2) |
