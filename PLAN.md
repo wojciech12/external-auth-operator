@@ -5,7 +5,7 @@ An External Secrets Operator (ESO)–style, 1-to-N Kubernetes operator that deli
 1. **Roles and scopes** checked against claims in the token (coarse-grained RBAC).
 2. **Relationship checks (ReBAC)** evaluated per request, such as "may this user edit this document?", against an engine such as OpenFGA or Permify.
 
-An application changes from the first to the second by changing one field in its `AuthPolicy` to `relation`, first in `audit` mode and then in `enforce` mode. Its route and its other fields do not change when the platform swaps the identity provider or the engine underneath. Section 7, Iteration 4, says what the application does after enforce.
+An application changes from the first to the second in three steps, all in its `AuthPolicy`: it adds a `relation` rule in `audit` mode, sets `enforce` once the audit data is clean, and then removes its role rules in a final written step. Its route and its other fields do not change when the platform swaps the identity provider or the engine underneath. Section 7, Iteration 4, gives the steps and what the application sees at each.
 
 ---
 
@@ -25,7 +25,7 @@ An application changes from the first to the second by changing one field in its
 - Switching a provider without changes to issuer URLs, client IDs, secrets, subject values (`sub`) or token claims. Applications that depend on those values must be prepared for a switch. Relation tuples are keyed by subject, so they need rewriting when subject values change (section 5).
 - Installing or operating the identity providers and authorization engines. Provisioning of those stays in Terraform.
 - List filtering (`ListObjects`) and transactional tuple writes. These stay in the application SDK (section 6).
-- Routes that have no `AuthPolicy`. The operator protects only the routes that have one. Requiring a policy on every route is a platform concern and is listed as not verified in section 11.
+- Routes that have no `AuthPolicy`. The operator protects only the routes that have one. A `SecurityPolicy` can also target a whole Gateway, which the platform may use as a default; the operator does not build that (section 11).
 
 ---
 
@@ -37,12 +37,12 @@ The plan reuses existing cloud-native primitives for the data plane and for prov
 
 - **Kuadrant / Authorino** ([features, as read](https://docs.kuadrant.io/1.5.x/authorino/docs/features/), [source](https://github.com/Kuadrant/authorino)). A Kubernetes-native Envoy `ext_authz` service. It authenticates with OIDC, JWT, API keys, mTLS and plain identities; authorizes with OPA, Kubernetes RBAC and pattern matching, and with SpiceDB; fetches metadata with HTTP requests (`metadata.http`, with GET or POST and request bodies built from the request); and injects response headers on success (`response.success.headers`). It has no built-in method for Keystone, OpenFGA or Permify.
 - **Envoy Gateway `SecurityPolicy`** ([concepts](https://gateway.envoyproxy.io/docs/concepts/gateway_api_extensions/security-policy/), [API reference](https://gateway.envoyproxy.io/docs/api/extension_types/), [OIDC task](https://gateway.envoyproxy.io/docs/tasks/security/oidc/)). Attaches `extAuth`, `jwt`, `oidc` and `authorization` to Gateway API routes through `targetRefs`. Facts from the API reference:
-  - `authorization` rules are evaluated in order, the first match applies, and the default action is deny.
+  - `authorization` rules are evaluated in order, the first match applies, and the default action is deny. A `SecurityPolicy` can target a whole `Gateway` as well as a route, and the route-level policy takes precedence ([concepts](https://gateway.envoyproxy.io/docs/concepts/gateway_api_extensions/security-policy/)).
   - A JWT principal matches a claim when one of its listed values matches (string claims must match exactly; string-array claims must contain one of the values). Several claims in one principal must all match.
   - A rule can also carry a Common Expression Language expression over request attributes.
   - `jwt.claimToHeaders` copies a claim into a request header, but the claim must be a string, integer, double or boolean. **Array claims are not supported.**
   - The OIDC login reads the Kubernetes Secret keys `client-id` and `client-secret`.
-- **Envoy Gateway as data plane.** The operator materializes and owns an Envoy `SecurityPolicy` per `AuthPolicy`, and points the `extAuth` filter at the operator's `ext_authz` data plane for every decision that needs one. Section 9 explains why the data plane is the operator's own server.
+- **Envoy Gateway as data plane.** The operator materializes and owns an Envoy `SecurityPolicy` per `AuthPolicy`, and points the `extAuth` filter at the operator's `ext_authz` data plane for every `AuthPolicy`. Section 9 explains why the data plane is the operator's own server.
 - **OpenFGA** ([Helm chart](https://artifacthub.io/packages/helm/openfga/openfga/0.4.2), [contextual tuples](https://openfga.dev/docs/interacting/contextual-tuples), [token claims guide](https://openfga.dev/docs/modeling/token-claims-contextual-tuples), [concepts](https://openfga.dev/docs/concepts)). A CNCF ReBAC engine. A `Check` request accepts up to **100 contextual tuples**. Contextual tuples let roles and groups from the identity provider take part in a check at runtime, without being written into OpenFGA's database.
 - **Permify** ([contextual tuples](https://docs.permify.co/operations/contextual-tuples)). Documents contextual tuples for permission checks, for dynamic relations that are not stored as tuples. Its limit per check is not verified (section 11).
 - **Keystone** ([Identity v3 API](https://docs.openstack.org/api-ref/identity/v3/), [token overview](https://docs.openstack.org/keystone/latest/admin/tokens-overview.html)). Tokens are validated by calling `GET /v3/auth/tokens`. Keystone offers two token formats: Fernet tokens, which are opaque, and JWS tokens, which are JWTs. Keystone recommends validating any token through its authentication API and strongly discourages relying on decoded payloads, because the payload is not an API contract.
@@ -131,17 +131,17 @@ status:
 |---|---|
 | `Supported` | The field is applied. |
 | `Emulated` | The field is applied, and the status lists the differences from the native behaviour. |
-| `Unsupported` | `AuthPolicy` gets `Accepted=False` with reason `UnsupportedField`. Nothing is written to the data plane for that policy. |
-| `Unsupported`, but listed in `allowUnsupported` | Applied without the field, and the field is listed in `portability.notApplied`. |
-| `roles`, `scopes` or `relation` in `allowUnsupported` | Rejected by the schema. Losing one of them would weaken access control. |
+| `Unsupported` | `AuthPolicy` gets `Accepted=False` with reason `UnsupportedField`. The policy's last working configuration stays; a new policy renders the deny-all route of rule 1. |
+
+`AuthPolicy` has no `allowUnsupported`: every field of it enforces access, so an `Unsupported` field always refuses the policy. `AuthApplication` has one for its non-security fields (section 7, Iteration 6).
 
 **Rules**
 
-1. If a policy is refused, the last working configuration stays in the live `Registry`. If there is no last working configuration, the route gets a deny-all `SecurityPolicy`, so that the route answers `403` and never reaches the application without a check. The status names the field and the reason.
+1. If a policy is refused, the last working configuration stays in the live `Registry`. If there is none, the route gets a deny-all `SecurityPolicy`: an `authorization` with no rules, which denies every request by default. The route then answers `403` and never reaches the application without a check. The status names the field and the reason.
 2. A provider or engine change never writes a field it does not support. The operator checks capabilities before it writes anything.
 3. `status.portability` says per `AuthPolicy` whether it is portable to every currently configured backend: `Portable`, `PortableWithEmulation` or `NotPortable`, with the fields that cause the last two.
 4. Backend-specific extensions are not in v1alpha1 of `AuthPolicy`. They would make the policy non-portable, and they are the main cost of a later switch.
-5. Subject values are not portable. Relation tuples are keyed by the verified principal's subject, so a provider whose `sub` values differ needs its tuples rewritten. The operator reports this in `status.portability` as `NotPortable` for any policy with a `relation` rule, until a subject mapping is set.
+5. Subject values are not portable. Relation tuples are keyed by the verified principal's subject, so a provider whose `sub` values differ needs its tuples rewritten when it is switched.
 
 ---
 
@@ -158,10 +158,10 @@ Unlike ESO, which runs asynchronously on the control plane, authentication and a
 | Engine timeout or error (OpenFGA, Permify) | In `enforce` mode, the request is denied with `503` and counted. In `audit` mode, the error is logged and counted, and the response follows the roles-and-scopes decision. |
 | Request matching no rule | Denied with `403`. The `authorization` rules have a default deny, and a `relation` rule covers only the methods and paths it names. |
 | Path normalization bypass | Enable Envoy `normalize_path` and `merge_slashes`. Reject paths with `..` or encoded slashes (`%2f`) in `ext_authz` before any OpenFGA object ID is extracted. |
-| East-west header spoofing | Strip the three contract headers (`X-Auth-Subject`, `X-Auth-Roles`, `X-Auth-Scopes`) at the gateway and again in `ext_authz`. Enforce a `NetworkPolicy` or mTLS so that upstream services accept traffic only from Envoy. |
-| Role or scope name that would split in the header | A name containing a comma, whitespace or a control character is denied and counted (section 8). |
+| East-west header spoofing | Strip the three contract headers (`X-Auth-Subject`, `X-Auth-Roles`, `X-Auth-Scopes`) at the gateway listener, with an `HTTPRoute` header filter, and again in `ext_authz`. Enforce a `NetworkPolicy` or mTLS so that upstream services accept traffic only from Envoy. |
+| Role or scope name that would split in the header | A name containing a comma or a control character is denied and counted (section 8). |
 | OpenFGA split brain | Hard boundary: `AuthPolicy` handles authentication, roles and scopes, and single-resource checks on `GET` and `DELETE /v1/{type}/{id}`. List filtering (`ListObjects`) and transactional tuple writes stay in the application SDK. |
-| Contextual tuple limit | At most 100 contextual tuples per check. A principal whose mapped roles and groups exceed the limit is denied with `403` and counted. |
+| Contextual tuple limit | At most 100 contextual tuples per check. A principal over the limit is logged and counted in `audit` mode, and denied with `403` and counted in `enforce` mode. |
 | `audit` mode drift | Prometheus alert for any production `AuthPolicy` that stays in `audit` longer than the allowed migration window. |
 | Name clash with Kuadrant | The kind `AuthPolicy` also exists in Kuadrant. See the note in section 7. |
 
@@ -180,21 +180,23 @@ Every iteration ends with property-based tests (Hegel) and a live test. A live t
 - Scaffold the operator with `kubebuilder` and `controller-runtime`.
 - Define the CRDs `ClusterAuthProvider`, `AuthProvider` (`type: static`) and `AuthPolicy` (`roles`, `scopes`, `anyOf` and `allOf`).
 - Implement a `FieldIndexer` for 1-to-N fan-out reconciliation, and validate `namespaceSelector`.
-- Implement the capability check of section 5: a policy that uses an `Unsupported` field gets `Accepted=False`, and a refused policy follows rule 1 of section 5 (last good configuration, or a deny-all `SecurityPolicy`).
-- Implement a thread-safe `Registry` and the Envoy gRPC `ext_authz` server. The server strips the three contract headers, rejects unnormalized paths, rejects role and scope names containing a comma, whitespace or a control character, and injects the normalized `X-Auth-Subject`, `X-Auth-Roles` and `X-Auth-Scopes` headers (contract in section 8).
+- Implement the capability check of section 5: a policy that uses an `Unsupported` field gets `Accepted=False`, and a refused policy follows rule 1 of section 5 (last good configuration, or a deny-all `SecurityPolicy`). The static provider's declared capabilities can be configured, so a test can mark a field `Unsupported`.
+- Render an `HTTPRoute` `RequestHeaderModifier` filter that removes the three contract headers from the client request, so that they are stripped at the gateway listener as well as in `ext_authz` ([Gateway API header modifier](https://gateway-api.sigs.k8s.io/guides/http-header-modifier/)).
+- Each role and scope rule names the HTTP methods and path it covers, so that a later step can remove the rules that cover one method only (Iteration 4).
+- Implement a thread-safe `Registry` and the Envoy gRPC `ext_authz` server. The server strips the three contract headers, rejects unnormalized paths, rejects role and scope names containing a comma or a control character, and injects the normalized `X-Auth-Subject`, `X-Auth-Roles` and `X-Auth-Scopes` headers (contract in section 8).
 
 **Hegel property-based tests**
 
 - *Policy evaluation invariants:* generate arbitrary `Principal{Roles, Scopes}` and `AuthPolicy` rules. Assert `allOf` monotonicity, `anyOf` commutativity, and fail-closed `403` when a claim is missing.
-- *Header and path security invariants:* assert that client-supplied `X-Auth-*` contract headers are always overwritten on `200 OK`, that paths containing `..` or `%2f` are rejected, and that a role or scope name containing a comma, whitespace or a control character is denied and counted, never split.
-- *Capability invariants:* generate policies that use an `Unsupported` field. Assert that no data-plane write happens for them, and that a refused policy leaves the last good configuration or a deny-all route.
+- *Header and path security invariants:* assert that client-supplied `X-Auth-*` contract headers are always overwritten on `200 OK`, that paths containing `..` or `%2f` are rejected, and that a role or scope name containing a comma or a control character is denied and counted, never split.
+- *Capability invariants:* generate policies that use an `Unsupported` field. Assert that no allow is written for them, and that a refused policy leaves the last good configuration or a deny-all route.
 - *Namespace isolation:* generate random namespace labels and `namespaceSelector` rules. Assert that unauthorized namespaces are always rejected with `Ready=False` and a deny-all route.
 
 **Live test**
 
 - `kind` cluster, Envoy Gateway and an HTTP echo backend.
-- Apply one `ClusterAuthProvider` (`static`) and three routes with their `AuthPolicy` resources: one in a namespace matching the `namespaceSelector`, one in a namespace that does not match, and one whose policy uses an `Unsupported` field.
-- Expected results: a request with no token gets `401`. A valid token for the matching namespace gets `200`, with the three headers injected and a spoofed `X-Auth-Roles` removed. The non-matching namespace and the refused policy both get `403`, and the refused policy's route never reaches the backend.
+- Apply one `ClusterAuthProvider` (`static`) whose declared capabilities mark one field `Unsupported`, and three routes with their `AuthPolicy` resources: one in a namespace matching the `namespaceSelector`, one in a namespace that does not match, and one whose policy uses the `Unsupported` field.
+- Expected results: a request with no token gets `401`. A valid token for the matching namespace gets `200`, with the three headers injected and a spoofed `X-Auth-Roles` removed. The non-matching namespace gets `403` from its `Ready=False` policy, and the refused policy's route gets `403` from the deny-all `SecurityPolicy`. Neither reaches the backend.
 
 ### Iteration 2: Production and staging authentication adapters (`oidc`, `keystone`, `webhook`)
 
@@ -203,17 +205,15 @@ Every iteration ends with property-based tests (Hegel) and a live test. A live t
 **Implementation**
 
 - **`OIDCProvider`:** JWKS discovery and caching, verification of `iss` and `aud`, and a `claimMapping` that accepts both JSON arrays and space-delimited strings for roles and scopes.
-  - *Okta:* Okta's org authorization server issues only ID tokens with a `groups` claim. Access tokens with a `groups` claim need a custom authorization server ([Okta docs](https://developer.okta.com/docs/guides/customize-tokens-groups-claim/main/), [authorization servers](https://developer.okta.com/docs/concepts/auth-servers/)). The `claimMapping` maps the group claim to roles, and Okta's [expression language](https://developer.okta.com/docs/reference/okta-expression-language/) and [federated claims](https://developer.okta.com/docs/guides/federated-claims/main/) shape the values.
+  - *Okta:* Okta's org authorization server issues ID tokens with a `groups` claim, and its access tokens are not intended for validation by your own apps ([authorization servers](https://developer.okta.com/docs/concepts/auth-servers/)). Access tokens with a `groups` claim need a custom authorization server ([groups claim guide](https://developer.okta.com/docs/guides/customize-tokens-groups-claim/main/)), which needs Okta's API Access Management, an optional add-on in production environments. The `claimMapping` maps the group claim to roles, and Okta's [expression language](https://developer.okta.com/docs/reference/okta-expression-language/) and [federated claims](https://developer.okta.com/docs/guides/federated-claims/main/) shape the values.
 - **`KeystoneProvider`:** the caller's Keystone token arrives in the incoming `X-Auth-Token` request header. The gateway strips only the three contract headers of section 8, so `X-Auth-Token` reaches `ext_authz`, which reads it before anything else. It then calls `GET /v3/auth/tokens` on the Identity v3 API ([reference](https://docs.openstack.org/api-ref/identity/v3/)), with the operator's own service credential in `X-Auth-Token` (from a Secret referenced by `ClusterAuthProvider`) and the caller's token in `X-Subject-Token`. It uses the timeout and cache from section 6. Role-to-scope synthesis is declared per Keystone role in `ClusterAuthProvider`, and the capability `roles` is `Emulated` on this backend. Keystone's validation is the only check the plan relies on, as the token overview recommends.
 - **`WebhookProvider`:** calls a configured HTTP endpoint with the token and expects a JSON principal with `subject`, `roles` and `scopes`. A timeout, a non-200 answer or a malformed body denies the request with `503` (for a provider that cannot answer) and never produces a partial principal.
-- **Allowed unsupported fields (section 5):** `allowUnsupported` applies to non-security fields only, and `status.portability` lists what was not applied.
 
 **Hegel property-based tests**
 
 - The `claimMapping` gives the same principal for a JSON array and for the equivalent space-delimited string.
 - Within the cache TTL, a Keystone decision is the same for the same token. The cache entry ends at the token's `expires_at`, so a test never expects acceptance after expiry.
 - A malformed or partial webhook response never produces a principal. The request is denied.
-- `allowUnsupported` never removes `roles`, `scopes` or `relation`, and `status.portability` lists every field it removed.
 
 **Live test**
 
@@ -230,13 +230,13 @@ Every iteration ends with property-based tests (Hegel) and a live test. A live t
 - `ClusterAuthzEngine` with `type: openfga`, the `static-tuples` engine for Dev, and namespaced `AuthzEngine` overrides. The OpenFGA store and authorization model are created in Terraform. The operator reads them by ID.
 - `AuthPolicy` gets a `relation` rule. It names the object type (from the URL, after normalization), the relation, and the subject. The subject is the verified principal's subject from the token validation, never a request header.
 - The `relation` rule covers `GET` and `DELETE` on `/v1/{type}/{id}` only. Other methods on the same route need a roles or scopes rule, or they are denied.
-- Roles and groups from the identity provider become contextual tuples on the `Check` request. The OpenFGA limit is 100 per request ([contextual tuples](https://openfga.dev/docs/interacting/contextual-tuples), [token claims guide](https://openfga.dev/docs/modeling/token-claims-contextual-tuples)). A principal that maps to more than 100 tuples is denied with `403` and counted.
-- A policy with a `relation` rule must also keep at least one roles or scopes rule, because the audit response follows the roles-and-scopes decision. A policy without one is refused (section 5).
+- Roles and groups from the identity provider become contextual tuples on the `Check` request. The OpenFGA limit is 100 per request ([contextual tuples](https://openfga.dev/docs/interacting/contextual-tuples), [token claims guide](https://openfga.dev/docs/modeling/token-claims-contextual-tuples)). A principal that maps to more than 100 tuples is logged and counted in `audit` mode, and is never sent with more than 100. In `enforce` mode it is denied with `403` (Iteration 4).
+- In `audit` mode, a policy with a `relation` rule must also keep at least one roles or scopes rule, because the response follows the roles-and-scopes decision. Such a policy without one is refused (section 5).
 - The OpenFGA engine runs in the live test through its Helm chart ([chart 0.4.2](https://artifacthub.io/packages/helm/openfga/openfga/0.4.2)).
 
 **Hegel property-based tests**
 
-- Generated sets of more than 100 contextual tuples are denied, and sets of 100 or fewer are sent unchanged.
+- Generated sets of more than 100 contextual tuples are never sent with a `Check` and are counted. Sets of 100 or fewer are sent unchanged.
 - For a model without exclusion (`but not`), adding a contextual tuple never removes an allow. This holds only for such models, and the generator avoids exclusion.
 - Object IDs containing `..`, `%2f` or an unnormalized path are rejected before the `Check` is built.
 - In `audit` mode, the HTTP status equals the status of the same policy without its `relation` rule, for every generated request.
@@ -255,9 +255,9 @@ Every iteration ends with property-based tests (Hegel) and a live test. A live t
 
 - `AuthPolicy.spec.enforcementMode` is `audit` or `enforce`. It applies to the `relation` rule only.
 - In `audit` mode, the relation result is computed and logged, and a metric counts disagreements with the roles-and-scopes decision. The response follows the roles-and-scopes decision.
-- In `enforce` mode, the response requires both the roles-and-scopes decision and the relation decision. An engine error denies with `503`.
+- In `enforce` mode, the response requires both the roles-and-scopes decision and the relation decision. An engine error denies with `503`, and a principal over the tuple limit is denied with `403`. Both are counted.
 - Moving to `enforce` is a change of one field. The operator pushes the change as a validated snapshot, and the last-known-good configuration stays in place if the change is invalid.
-- **Finishing the move.** The app removes its roles and scopes rules in a final written step, after the enforce data shows no unexpected denials. The operator accepts the removal as a normal change to the `AuthPolicy`, and the step is listed in the application team's runbook. Until that step, the role rules remain in force, so a mistake in the relation model still fails closed.
+- **Finishing the move.** After the enforce data shows no unexpected denials, the application removes its role rules in a final written step. The step removes only the role rules that cover `GET` and `DELETE` on `/v1/{type}/{id}`, which the relation rule now decides. Role rules that cover other methods, such as lists and writes, stay, because the relation rule does not cover them. The operator accepts the removal as a normal change to the `AuthPolicy`, and the step is listed in the application team's runbook. Until that step, the role rules stay in force, so a mistake in the relation model still fails closed.
 - Prometheus alert for any production `AuthPolicy` that stays in `audit` longer than the allowed migration window (section 6).
 
 **Hegel property-based tests**
@@ -271,7 +271,7 @@ Every iteration ends with property-based tests (Hegel) and a live test. A live t
 
 - Apply a policy in `audit` mode. Requests that the relation check would deny return `200`, and the disagreement is logged and counted.
 - Change the same policy's `enforcementMode` to `enforce`. The same requests now return `403`, and the rest of the manifest is unchanged.
-- Remove the role rules in the final written step. The relation rule alone then decides, and the requests that were allowed keep `200`.
+- Take the final written step. The `GET` and `DELETE` role rules are removed, the relation rule alone decides those requests, and the requests that were allowed keep `200`. A list or write on the same route keeps its role rule and its result.
 
 ### Iteration 5: Permify engine (`ClusterAuthzEngine` of type `permify`)
 
@@ -306,6 +306,7 @@ Every iteration ends with property-based tests (Hegel) and a live test. A live t
   - The operator deletes only clients that carry its marker.
   - `policy.allowedNamespaces` limits which namespaces may create clients. `policy.allowedRedirectHosts` limits which hosts may appear in `redirectURIs`. `policy.allowExtensions` is `false` by default, so `extensions.<provider>` is refused until it is set.
 - **The Secret keys match what Envoy Gateway's OIDC login reads** ([OIDC task](https://gateway.envoyproxy.io/docs/tasks/security/oidc/)): `client-id` and `client-secret` for confidential clients, and `issuer-url`. Endpoints come from OIDC discovery at the issuer.
+- **Login through the gateway.** The operator renders the `oidc` filter into the `SecurityPolicy` it already owns for the route, reading the Secret above. In Envoy Gateway's default filter order, `ext_authz` runs before `oauth2`, so the platform sets `EnvoyProxy` `filterOrder` to place `oauth2` before `ext_authz`, which the operator requires. The operator also sets `forwardAccessToken`, so that the backend receives the access token ([extension API reference](https://gateway.envoyproxy.io/docs/api/extension_types/)).
 - **One `ClusterAuthProvider` holds both kinds of settings, and they stay apart:**
   - *Verification settings* (issuer, audience, JWKS source and `claimMapping`) are read by the data plane to verify tokens. They carry no secrets.
   - *Admin credentials* (`credentialsSecretRef`, and the optional `caBundleRef`) are read only by the operator, to write clients to the provider. They never leave the control plane. Application namespaces do not get them.
@@ -324,7 +325,7 @@ Every iteration ends with property-based tests (Hegel) and a live test. A live t
 
 **Live test**
 
-- `kind` with Keycloak. An `AuthApplication` creates a client. A route is protected by a `SecurityPolicy` `oidc` filter that reads the published Secret, and a browser login through the gateway succeeds. The backend receives the three contract headers and no login logic.
+- `kind` with Keycloak and the `EnvoyProxy` `filterOrder` set as above. An `AuthApplication` creates a client. A browser without a token is redirected to the Keycloak login through the gateway, the login succeeds, and the backend receives the three contract headers and no login logic.
 
 ---
 
@@ -334,7 +335,7 @@ Kuadrant also has a kind named `AuthPolicy` ([reference](https://docs.kuadrant.i
 
 ### Okta notes
 
-- Okta's org authorization server issues only ID tokens with a `groups` claim. Access tokens with a `groups` claim need a custom authorization server ([Okta docs](https://developer.okta.com/docs/guides/customize-tokens-groups-claim/main/)).
+- Okta's org authorization server issues ID tokens with a `groups` claim, and its access tokens are not intended for validation by your own apps. Access tokens with a `groups` claim need a custom authorization server ([authorization servers](https://developer.okta.com/docs/concepts/auth-servers/), [groups claim guide](https://developer.okta.com/docs/guides/customize-tokens-groups-claim/main/)). A custom authorization server needs Okta's API Access Management, an optional add-on in production environments.
 - Whether that custom authorization server has a price in production is not verified (section 11).
 - The live test for Okta needs an online tenant, which the `kind` test does not have. Okta is covered by the property tests and by a manual check against a tenant before Prod use.
 
@@ -347,13 +348,13 @@ Applications depend on the three headers and on nothing else from the token. The
 | Header | Value | Meaning |
 |---|---|---|
 | `X-Auth-Subject` | The subject string from the provider | Who the caller is. |
-| `X-Auth-Roles` | Role names, joined with a comma, with no spaces | Roles the caller holds. |
-| `X-Auth-Scopes` | Scope names, joined with a comma, with no spaces | Scopes the caller holds. |
+| `X-Auth-Roles` | Role names, joined with a comma | Roles the caller holds. |
+| `X-Auth-Scopes` | Scope names, joined with a comma | Scopes the caller holds. |
 
 **Rules**
 
 - An absent or empty `X-Auth-Roles` or `X-Auth-Scopes` means no roles or no scopes. It is never a default grant.
-- A role or scope name that contains a comma, whitespace or a control character is never sent. The request is denied with `403` and the name is counted, because joining it with a comma would let a name such as `viewer,admin` grant two roles.
+- A role or scope name that contains a comma or a control character is never sent. The request is denied with `403` and the name is counted, because joining it with a comma would let a name such as `viewer,admin` grant two roles.
 - The gateway strips the three contract headers that a client sends, and `ext_authz` sets them itself. Upstream services accept traffic only from the gateway (mTLS or `NetworkPolicy`). Without that, the headers can be forged.
 - The header set does not carry the relation result. In `enforce` mode the application sees a denial only as the `403` response.
 
@@ -361,7 +362,7 @@ Applications depend on the three headers and on nothing else from the token. The
 
 - The `X-Auth-Subject` value. The `sub` claim's format differs between providers, so an application must not parse it.
 - Any claim other than roles and scopes.
-- The token format, and whether the application ever receives the token. The incoming `X-Auth-Token` header is not part of the contract. The data plane removes it before the application sees it, which Envoy's `ext_authz` response is expected to allow; that is not verified (section 11).
+- The token format, and whether the application ever receives the token. The incoming `X-Auth-Token` header is not part of the contract. The data plane removes it before the application sees it, with `headers_to_remove` in the `ext_authz` response (section 11).
 - Role and scope names beyond what the `AuthPolicy` of that application declares.
 
 ---
@@ -384,22 +385,23 @@ Applications depend on the three headers and on nothing else from the token. The
 
 ### 9.3 Spike and stop conditions
 
-- **Authorino spike, before Iteration 1 is released.** Run one route with an Authorino `AuthConfig` that: authenticates a JWT; injects the three contract headers; calls OpenFGA through `metadata.http` with contextual tuples built from the roles; and validates a Keystone token through its API. If all four work, the project owners decide whether Authorino becomes the data plane. That decision changes section 3 and is asked on a card before any change.
+- **Authorino spike, before Iteration 1 starts.** Run one route with an Authorino `AuthConfig` that: authenticates a JWT; injects the three contract headers; calls OpenFGA through `metadata.http` with contextual tuples built from the roles; and validates a Keystone token through its API. If all four work, the project owners decide whether Authorino becomes the data plane. That decision changes section 3 and is made before any change to it.
 - **If the spike fails** on any of the four, the own `ext_authz` server stays for every policy, and section 9.2 stands.
-- **Envoy Gateway `authorization`** is not used for the request path on any backend in this plan. If a later version of the plan uses it for roles and scopes, the header contract of section 8 must still be served by the server.
+- **Envoy Gateway `authorization`** is used in one place only: the deny-all `SecurityPolicy` of section 5, rule 1, which has no rules and so denies every request. Roles, scopes and relation checks are decided by the operator's own server. If a later version of the plan uses it for roles and scopes, the header contract of section 8 must still be served by the server.
 - **Stop and ask the project owners** before any change to the architecture in section 3.
 
 ### 9.4 Decisions that are open
 
-- The meaning of `enforce` for role rules (section 7, Iteration 4). The project owners choose between keeping both decisions, with a final written removal step, and letting the relation rule replace the role rules. The plan keeps the first until they choose.
 - The Authorino spike (section 9.3).
+
+The meaning of `enforce` for role rules is settled: both decisions apply, and the application removes its role rules last, in a written step (section 7, Iteration 4).
 
 ---
 
 ## 10. Sources
 
 - Kuadrant and Authorino: [Authorino features](https://docs.kuadrant.io/1.5.x/authorino/docs/features/), [Authorino source](https://github.com/Kuadrant/authorino), [AuthPolicy reference](https://docs.kuadrant.io/1.5.x/kuadrant-operator/doc/reference/authpolicy/)
-- Envoy Gateway: [SecurityPolicy concepts](https://gateway.envoyproxy.io/docs/concepts/gateway_api_extensions/security-policy/), [extension API reference](https://gateway.envoyproxy.io/docs/api/extension_types/), [OIDC task](https://gateway.envoyproxy.io/docs/tasks/security/oidc/)
+- Envoy Gateway: [SecurityPolicy concepts](https://gateway.envoyproxy.io/docs/concepts/gateway_api_extensions/security-policy/), [extension API reference](https://gateway.envoyproxy.io/docs/api/extension_types/), [OIDC task](https://gateway.envoyproxy.io/docs/tasks/security/oidc/), [Gateway API header modifier](https://gateway-api.sigs.k8s.io/guides/http-header-modifier/), [ext_authz API](https://www.envoyproxy.io/docs/envoy/latest/api-v3/service/auth/v3/external_auth.proto)
 - OpenFGA: [contextual tuples](https://openfga.dev/docs/interacting/contextual-tuples), [token claims guide](https://openfga.dev/docs/modeling/token-claims-contextual-tuples), [concepts](https://openfga.dev/docs/concepts), [Helm chart](https://artifacthub.io/packages/helm/openfga/openfga/0.4.2), [Terraform provider](https://registry.terraform.io/providers/openfga/openfga/latest/docs)
 - Permify: [contextual tuples](https://docs.permify.co/operations/contextual-tuples)
 - Keystone: [Identity v3 API](https://docs.openstack.org/api-ref/identity/v3/), [token overview](https://docs.openstack.org/keystone/latest/admin/tokens-overview.html)
@@ -416,8 +418,9 @@ Each claim in this plan has a source in section 10, or it is listed here.
 | Topic | State | Effect |
 |---|---|---|
 | Envoy Gateway: whether a JWT `authorization` rule can express every `anyOf` and `allOf` combination of `AuthPolicy` | The API reference gives the matching rules (section 2). Not tested against our rule set | Matters only if the Envoy option is revisited (section 9) |
-| Envoy Gateway: how a route is protected when it has no `AuthPolicy` | Not verified whether a gateway-wide default deny can be expressed | The platform must give every route a policy (section 1) |
-| Envoy `ext_authz`: removing `X-Auth-Token` from the request before the application | Expected from Envoy's external authorization response; not run | Section 8 depends on it |
+| Routes with no `AuthPolicy` | A `SecurityPolicy` can target a whole Gateway, and route-level policies take precedence ([concepts](https://gateway.envoyproxy.io/docs/concepts/gateway_api_extensions/security-policy/)). Not run here; whether a gateway-wide deny covers such routes is not tested | The platform chooses its default (section 1) |
+| `EnvoyProxy` `filterOrder` placing `oauth2` before `ext_authz` | Documented in the extension API reference; not run | Iteration 6 live test |
+| Envoy `ext_authz`: `headers_to_remove` removes `X-Auth-Token` before the application | Documented in the ext_authz API; not run | Section 8 depends on it |
 | Authorino: OpenFGA contextual tuples and Keystone validation through `metadata.http` | Features are documented; the fit is not tested | The Authorino spike (section 9.3) |
 | Authorino: version | The features page read is the 1.5.x page, which carries a notice that it is not the latest version | Pin the version when the spike starts |
 | Okta: price of a custom authorization server in production | Not checked | Affects cost, not design |
